@@ -245,6 +245,10 @@ class DetailActivity : AppCompatActivity() {
         val watchedGlobal = history?.epIndex ?: -1
         val watchedLocal = if (watchedGlobal in start until end) watchedGlobal - start else -1
         val posMs = history?.positionMs ?: 0L
+        val focusedPos = if (rvEpisodes.hasFocus()) {
+            val child = rvEpisodes.focusedChild
+            if (child != null) rvEpisodes.getChildAdapterPosition(child) else -1
+        } else -1
         epAdapter.submit(slice.mapIndexed { idx, ep ->
             val global = start + idx
             when {
@@ -253,6 +257,11 @@ class DetailActivity : AppCompatActivity() {
                 else -> ep.name
             }
         }, watchedLocal)
+        if (focusedPos >= 0 && focusedPos < slice.size) {
+            rvEpisodes.postDelayed({
+                rvEpisodes.findViewHolderForAdapterPosition(focusedPos)?.itemView?.requestFocus()
+            }, 60)
+        }
     }
 
     private fun refreshHistoryAndFavUi() {

@@ -143,6 +143,7 @@ class LiveActivity : AppCompatActivity() {
             val flatPos = flatChannels.indexOf(ch)
             if (flatPos >= 0) {
                 channelFlatIdx = flatPos
+                chAdapter.setSelected(idx)
                 liveDrawer.visibility = View.GONE
                 playCurrentChannel(resetSub = true)
             }
@@ -214,7 +215,7 @@ class LiveActivity : AppCompatActivity() {
             } catch (e: Throwable) {
                 showLoading("加载「${src.name}」失败：${e.message}，按确认键切换其它直播源")
                 liveDrawer.visibility = View.VISIBLE
-                rvSources.post { rvSources.findViewHolderForAdapterPosition(sourceIdx)?.itemView?.requestFocus() }
+                rvSources.postDelayed({ rvSources.findViewHolderForAdapterPosition(sourceIdx)?.itemView?.requestFocus() }, 80)
             }
         }
     }
@@ -324,14 +325,14 @@ class LiveActivity : AppCompatActivity() {
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MENU -> {
                 liveDrawer.visibility = View.VISIBLE
                 renderGroupChannels()
-                rvChannels.post {
+                rvChannels.postDelayed({
                     val grp = groups.getOrNull(groupIdx)
                     val curCh = flatChannels.getOrNull(channelFlatIdx)
                     val idx = grp?.channels?.indexOf(curCh)?.coerceAtLeast(0) ?: 0
                     rvChannels.scrollToPosition(idx)
                     rvChannels.findViewHolderForAdapterPosition(idx)?.itemView?.requestFocus()
                         ?: rvSources.findViewHolderForAdapterPosition(sourceIdx)?.itemView?.requestFocus()
-                }
+                }, 80)
                 return true
             }
             KeyEvent.KEYCODE_BACK -> {

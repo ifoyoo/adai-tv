@@ -153,6 +153,9 @@ class SearchActivity : AppCompatActivity() {
             setInputText("")
             resetSearchResults()
             Toast.makeText(this, "已清空搜索框", Toast.LENGTH_SHORT).show()
+            rvKeypad.postDelayed({
+                rvKeypad.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
+            }, 80)
         }
         findViewById<View>(R.id.btnDoSearch).setOnClickListener {
             handler.removeCallbacks(debouncedSearch)
@@ -205,6 +208,9 @@ class SearchActivity : AppCompatActivity() {
             } else {
                 false
             }
+        }
+        etSearch.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus) hideSoftKeyboard()
         }
         etSearch.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -340,6 +346,11 @@ class SearchActivity : AppCompatActivity() {
             val list = TvBoxApi.fetchSuggestions(site, kw)
             if (etSearch.text.toString().trim() != kw) return@launch
             if (list.isEmpty()) {
+                if (suggestSection.hasFocus()) {
+                    rvKeypad.postDelayed({
+                        rvKeypad.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
+                    }, 60)
+                }
                 suggestSection.visibility = View.GONE
             } else {
                 suggestAdapter.submit(list)
@@ -453,7 +464,7 @@ class SearchActivity : AppCompatActivity() {
                             }
                         }
                     } else {
-                        progress.visibility = View.VISIBLE
+                        progress.visibility = View.GONE
                         tvEmpty.text = "正在全网搜索「$kw」…"
                         tvEmpty.visibility = View.VISIBLE
                     }
@@ -468,7 +479,7 @@ class SearchActivity : AppCompatActivity() {
                         val fullRes = TvBoxApi.search(site, kw, 1, remote = true)
                         if (kw != currentKeyword) return@launch
                         isExpanding = false
-                        renderSearchResult(fullRes, kw, focusResults)
+                        renderSearchResult(fullRes, kw, focusResults, preservePosition = resultAdapter.itemCount > 0)
                     } catch (e: Throwable) {
                         if (kw != currentKeyword) return@launch
                         isExpanding = false
@@ -498,27 +509,49 @@ class SearchActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderSearchResult(res: VodPage, kw: String, focusResults: Boolean) {
+    private fun renderSearchResult(
+        res: VodPage,
+        kw: String,
+        focusResults: Boolean,
+        preservePosition: Boolean = false
+    ) {
         progress.visibility = View.GONE
         totalPages = res.pageCount.coerceAtLeast(1)
         totalItems = res.total
+        val lm = rvResults.layoutManager as? GridLayoutManager
+        val firstVisible = lm?.findFirstVisibleItemPosition() ?: 0
+        val focusedCard = if (rvResults.hasFocus()) {
+            val child = rvResults.focusedChild
+            if (child != null) resultAdapter.itemAt(rvResults.getChildAdapterPosition(child)) else null
+        } else null
         val cards = res.items.map { CardEntry(it.id, it.name, it.pic, it.remarks, sub = vodMeta(it)) }
         resultAdapter.submit(cards)
-        rvResults.scrollToPosition(0)
         if (cards.isEmpty()) {
             tvSummary.visibility = View.GONE
             tvEmpty.text = "没有搜到「$kw」\n可尝试更短的拼音首字母或点击上方热搜词"
             tvEmpty.visibility = View.VISIBLE
             pagerBar.visibility = View.GONE
+            return
+        }
+        tvEmpty.visibility = View.GONE
+        if (preservePosition) {
+            rvResults.scrollToPosition(firstVisible.coerceIn(0, cards.size - 1))
+            if (focusedCard != null) {
+                val newPos = resultAdapter.indexOfKey(focusedCard.siteKey, focusedCard.vodId)
+                val targetPos = if (newPos >= 0) newPos else 0
+                rvResults.postDelayed({
+                    rvResults.findViewHolderForAdapterPosition(targetPos)?.itemView?.requestFocus()
+                }, 60)
+            }
         } else {
-            tvEmpty.visibility = View.GONE
-            updateFooterState()
+            rvResults.scrollToPosition(0)
             if (focusResults) {
-                rvResults.post {
+                rvResults.postDelayed({
                     rvResults.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
-                }
+                }, 60)
             }
         }
+        updateFooterState()
     }
 
     private fun maybeLoadNextPage(anchorIndex: Int) {
@@ -570,7 +603,7 @@ class SearchActivity : AppCompatActivity() {
 
         tvSummary.visibility = if (currentKeyword.isNotEmpty() && loadedCount > 0) View.VISIBLE else View.GONE
         tvSummary.text = when {
-            isExpanding -> "「$currentKeyword」已找到 $loadedCount 部 · 正在全网搜索…"
+            isExpanding -> "已找到 $loadedCount 部 · 全网搜索中…"
             isLoadingMore -> "已加载 $loadedCount 部 · 加载中..."
             totalItems > 0 -> "「$currentKeyword」共 $totalItems 部"
             else -> "「$currentKeyword」$loadedCount 部"

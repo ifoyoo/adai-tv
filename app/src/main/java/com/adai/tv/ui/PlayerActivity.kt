@@ -460,9 +460,9 @@ class PlayerActivity : AppCompatActivity() {
             adp.submit(route.episodes.map { it.name }, epIdx)
             rvSideList.adapter = adp
             rvSideList.scrollToPosition(epIdx)
-            rvSideList.post {
+            rvSideList.postDelayed({
                 rvSideList.findViewHolderForAdapterPosition(epIdx)?.itemView?.requestFocus()
-            }
+            }, 80)
         } else {
             tvSideTitle.text = "切换线路（共 ${v.routes.size} 条）"
             rvSideList.layoutManager = LinearLayoutManager(this)
@@ -477,9 +477,9 @@ class PlayerActivity : AppCompatActivity() {
             adp.submit(v.routes.map { "${it.name}（${it.episodes.size}集）" }, routeIdx)
             rvSideList.adapter = adp
             rvSideList.scrollToPosition(routeIdx)
-            rvSideList.post {
+            rvSideList.postDelayed({
                 rvSideList.findViewHolderForAdapterPosition(routeIdx)?.itemView?.requestFocus()
-            }
+            }, 80)
         }
     }
 

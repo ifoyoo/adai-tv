@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.8.2
+
+- UI interaction polish: filter sheet now traps D-pad focus, preserves focus while facet counts refresh, avoids flicker on reopen and restores focus to the filter button/retry button on close.
+- Search: phase-2 upstream results preserve scroll position and focused card; single-char/empty states no longer overlap spinner and text; clearing input returns focus to keypad; IME hides when leaving the input.
+- Settings: no longer auto-opens the system IME; initial focus lands on a button; selected states shown for decode/aspect/font scale.
+- Library: correct clear button label for favorites, initial focus on first card, focus preserved after returning from detail.
+- Detail/Player/Live: preserve episode focus when watched markers refresh; more reliable drawer focus timing; live channel selection state updated.
+- Adapters skip redundant notifyDataSetChanged to avoid D-pad focus jumps.
+
 ## v1.8.1
 
 - Keep the project lean for old TV boxes: remove the non-core monitoring dashboard, public `search_stats` endpoint and anonymous open/play scoring (`ac=hit` / `feedback_score`); hot ranking uses content signals only again.

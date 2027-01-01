@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.util.TypedValue
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -57,6 +58,7 @@ class MainActivity : AppCompatActivity() {
     private var loadMoreJob: Job? = null
     private var facetsJob: Job? = null
 
+    private lateinit var mainContent: ViewGroup
     private lateinit var tvAppTitle: TextView
     private lateinit var btnSite: TextView
     private lateinit var tvTopPageHint: TextView
@@ -111,6 +113,7 @@ class MainActivity : AppCompatActivity() {
     private var shownYearOptions: List<FilterOption> = emptyList()
     private var shownSortOptions: List<FilterOption> = emptyList()
     private var currentFacets: FilterFacets? = null
+    private var facetsKey: String = ""
     private var lastFilterButton: View? = null
 
     private var currentPage: Int = 1
@@ -204,6 +207,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        mainContent = findViewById(R.id.mainContent)
         tvAppTitle = findViewById(R.id.tvAppTitle)
         btnSite = findViewById(R.id.btnSite)
         tvTopPageHint = findViewById(R.id.tvTopPageHint)
@@ -294,8 +298,7 @@ class MainActivity : AppCompatActivity() {
                 if (currentGenre != opt.key) {
                     currentGenre = opt.key
                     refreshFilterButtons()
-                    loadPage(currentCatId, 1, focusGridTop = false)
-                    refreshFacets()
+                    onFilterChanged()
                 }
             }
         }
@@ -305,8 +308,7 @@ class MainActivity : AppCompatActivity() {
                 if (currentArea != opt.key) {
                     currentArea = opt.key
                     refreshFilterButtons()
-                    loadPage(currentCatId, 1, focusGridTop = false)
-                    refreshFacets()
+                    onFilterChanged()
                 }
             }
         }
@@ -316,8 +318,7 @@ class MainActivity : AppCompatActivity() {
                 if (currentYear != opt.key) {
                     currentYear = opt.key
                     refreshFilterButtons()
-                    loadPage(currentCatId, 1, focusGridTop = false)
-                    refreshFacets()
+                    onFilterChanged()
                 }
             }
         }
@@ -500,6 +501,17 @@ class MainActivity : AppCompatActivity() {
         btnFilterSort.isSelected = currentSort != "hot"
     }
 
+    private fun facetsKeyFor(catId: Int, area: String, year: String, genre: String): String =
+        "$catId|$area|$year|$genre"
+
+    private fun onFilterChanged() {
+        currentFacets = null
+        facetsKey = ""
+        renderFilterSheetOptions(preserveFocus = true)
+        loadPage(currentCatId, 1, focusGridTop = false)
+        refreshFacets()
+    }
+
     private fun openFilterSheet(focusRow: Int) {
         if (currentCatId == 0 || !isAdaiCurated) return
         lastFilterButton = when (focusRow) {
@@ -512,10 +524,14 @@ class MainActivity : AppCompatActivity() {
         activeYearOptions = yearOptions
         activeSortOptions = sortOptions
         refreshFilterButtons()
-        currentFacets = null
-        renderFilterSheetOptions()
-        refreshFacets()
+        val key = facetsKeyFor(currentCatId, currentArea, currentYear, currentGenre)
+        if (facetsKey != key) {
+            currentFacets = null
+        }
+        renderFilterSheetOptions(preserveFocus = false)
+        mainContent.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
         filterOverlay.visibility = View.VISIBLE
+        refreshFacets()
         val targetRv = when (focusRow) {
             0 -> rvFilterGenre
             1 -> rvFilterArea
@@ -528,10 +544,10 @@ class MainActivity : AppCompatActivity() {
             2 -> yearAdapter
             else -> sortAdapter
         }
-        targetRv.post {
+        targetRv.postDelayed({
             targetRv.findViewHolderForAdapterPosition(targetAdapter.selectedPos)?.itemView?.requestFocus()
                 ?: btnFilterDone.requestFocus()
-        }
+        }, 80)
     }
 
     private fun facetCountForYear(key: String, years: Map<String, Int>): Int {
@@ -564,7 +580,29 @@ class MainActivity : AppCompatActivity() {
         return out
     }
 
-    private fun renderFilterSheetOptions() {
+    private fun renderFilterSheetOptions(preserveFocus: Boolean = false) {
+        var focusRow = -1
+        var focusKey: String? = null
+        if (preserveFocus && filterOverlay.visibility == View.VISIBLE) {
+            when {
+                rvFilterGenre.hasFocus() -> {
+                    focusRow = 0
+                    focusKey = shownGenreOptions.getOrNull(genreAdapter.focusedPos)?.key
+                }
+                rvFilterArea.hasFocus() -> {
+                    focusRow = 1
+                    focusKey = shownAreaOptions.getOrNull(areaAdapter.focusedPos)?.key
+                }
+                rvFilterYear.hasFocus() -> {
+                    focusRow = 2
+                    focusKey = shownYearOptions.getOrNull(yearAdapter.focusedPos)?.key
+                }
+                rvFilterSort.hasFocus() -> {
+                    focusRow = 3
+                    focusKey = shownSortOptions.getOrNull(sortAdapter.focusedPos)?.key
+                }
+            }
+        }
         val facets = currentFacets
         if (facets == null) {
             shownGenreOptions = activeGenreOptions
@@ -591,12 +629,38 @@ class MainActivity : AppCompatActivity() {
         submit(areaAdapter, shownAreaOptions, currentArea)
         submit(yearAdapter, shownYearOptions, currentYear)
         submit(sortAdapter, shownSortOptions, currentSort)
+        if (preserveFocus && focusRow >= 0 && focusKey != null) {
+            val rv = when (focusRow) {
+                0 -> rvFilterGenre
+                1 -> rvFilterArea
+                2 -> rvFilterYear
+                else -> rvFilterSort
+            }
+            val adapter = when (focusRow) {
+                0 -> genreAdapter
+                1 -> areaAdapter
+                2 -> yearAdapter
+                else -> sortAdapter
+            }
+            val opts = when (focusRow) {
+                0 -> shownGenreOptions
+                1 -> shownAreaOptions
+                2 -> shownYearOptions
+                else -> shownSortOptions
+            }
+            val pos = opts.indexOfFirst { it.key == focusKey }.let { if (it >= 0) it else adapter.selectedPos }
+            rv.postDelayed({
+                rv.findViewHolderForAdapterPosition(pos)?.itemView?.requestFocus()
+                    ?: btnFilterDone.requestFocus()
+            }, 60)
+        }
     }
 
     private fun refreshFacets() {
         facetsJob?.cancel()
         if (currentCatId == 0 || !isAdaiCurated) {
             currentFacets = null
+            facetsKey = ""
             return
         }
         val site = AdaiApp.instance.activeSite() ?: return
@@ -604,12 +668,16 @@ class MainActivity : AppCompatActivity() {
         val area = currentArea
         val year = currentYear
         val genre = currentGenre
+        val key = facetsKeyFor(catId, area, year, genre)
         facetsJob = scope.launch {
             val facets = TvBoxApi.fetchFacets(site, catId, area, year, genre)
-            if (catId != currentCatId) return@launch
+            if (catId != currentCatId || area != currentArea || year != currentYear || genre != currentGenre) {
+                return@launch
+            }
             currentFacets = facets
+            facetsKey = key
             if (filterOverlay.visibility == View.VISIBLE) {
-                renderFilterSheetOptions()
+                renderFilterSheetOptions(preserveFocus = true)
             }
         }
     }
@@ -617,7 +685,12 @@ class MainActivity : AppCompatActivity() {
     private fun closeFilterSheet() {
         if (filterOverlay.visibility != View.VISIBLE) return
         filterOverlay.visibility = View.GONE
-        lastFilterButton?.requestFocus()
+        mainContent.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        if (emptyBox.visibility == View.VISIBLE) {
+            findViewById<View>(R.id.btnRetry).requestFocus()
+        } else {
+            lastFilterButton?.requestFocus()
+        }
     }
 
     private fun selectPrimaryChannel(pos: Int) {
@@ -634,8 +707,10 @@ class MainActivity : AppCompatActivity() {
         activeYearOptions = yearOptions
         activeSortOptions = sortOptions
         currentFacets = null
+        facetsKey = ""
         facetsJob?.cancel()
         filterOverlay.visibility = View.GONE
+        mainContent.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
 
         if (ch.defaultCatId == 0) {
             filterBar.visibility = View.GONE
@@ -687,6 +762,7 @@ class MainActivity : AppCompatActivity() {
                 activeYearOptions = yearOptions
                 activeSortOptions = sortOptions
                 currentFacets = null
+                facetsKey = ""
                 windowStartPage = 1
                 currentPage = 1
                 totalPages = 1
@@ -694,6 +770,7 @@ class MainActivity : AppCompatActivity() {
 
                 filterBar.visibility = View.GONE
                 filterOverlay.visibility = View.GONE
+                mainContent.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
                 refreshFilterButtons()
                 primaryAdapter.submit(
                     primaryChannels.mapIndexed { idx, p -> CategoryItem(idx, p.label) },
@@ -961,6 +1038,10 @@ class MainActivity : AppCompatActivity() {
     private fun showError(msg: String) {
         tvStatus.text = msg
         emptyBox.visibility = View.VISIBLE
+        if (filterOverlay.visibility != View.VISIBLE) {
+            val retry = findViewById<View>(R.id.btnRetry)
+            retry.post { retry.requestFocus() }
+        }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {

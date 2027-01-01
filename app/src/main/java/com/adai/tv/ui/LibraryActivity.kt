@@ -21,8 +21,11 @@ class LibraryActivity : AppCompatActivity() {
 
     private lateinit var rv: RecyclerView
     private lateinit var tvEmpty: TextView
+    private lateinit var btnClear: TextView
+    private lateinit var btnBack: TextView
     private lateinit var adapter: VodGridAdapter
     private var isFavorites: Boolean = false
+    private var firstLoad: Boolean = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -32,9 +35,12 @@ class LibraryActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.tvLibTitle).text = if (isFavorites) "我的收藏" else "观看历史"
         rv = findViewById(R.id.rvLibrary)
         tvEmpty = findViewById(R.id.tvLibEmpty)
+        btnClear = findViewById(R.id.btnLibClear)
+        btnBack = findViewById(R.id.btnLibBack)
+        btnClear.text = if (isFavorites) "清空收藏" else "清空记录"
 
-        findViewById<View>(R.id.btnLibBack).setOnClickListener { finish() }
-        findViewById<View>(R.id.btnLibClear).setOnClickListener {
+        btnBack.setOnClickListener { finish() }
+        btnClear.setOnClickListener {
             if (isFavorites) AdaiApp.instance.store.clearFavorites()
             else AdaiApp.instance.store.clearHistory()
             Toast.makeText(this, "已清空", Toast.LENGTH_SHORT).show()
@@ -79,7 +85,24 @@ class LibraryActivity : AppCompatActivity() {
                 CardEntry(it.vodId, it.vodName, it.vodPic, it.vodRemarks, sub, it.siteKey)
             }
         }
+        val focusedCard = if (rv.hasFocus()) {
+            val child = rv.focusedChild
+            if (child != null) adapter.itemAt(rv.getChildAdapterPosition(child)) else null
+        } else null
         adapter.submit(cards)
         tvEmpty.visibility = if (cards.isEmpty()) View.VISIBLE else View.GONE
+        if (cards.isEmpty()) {
+            if (firstLoad || rv.hasFocus()) btnBack.requestFocus()
+            firstLoad = false
+            return
+        }
+        val target = focusedCard ?: if (firstLoad) cards.first() else null
+        if (target != null) {
+            val pos = adapter.indexOfKey(target.siteKey, target.vodId).let { if (it >= 0) it else 0 }
+            rv.postDelayed({
+                rv.findViewHolderForAdapterPosition(pos)?.itemView?.requestFocus()
+            }, 80)
+        }
+        firstLoad = false
     }
 }

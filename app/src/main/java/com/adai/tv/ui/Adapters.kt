@@ -125,15 +125,25 @@ class VodGridAdapter(
     private val seenKeys = HashSet<String>()
 
     fun submit(list: List<CardEntry>) {
-        items.clear()
-        seenKeys.clear()
+        val next = ArrayList<CardEntry>()
+        val nextSeen = HashSet<String>()
         for (c in list) {
-            if (seenKeys.add("${c.siteKey}:${c.vodId}")) {
-                items.add(c)
+            if (nextSeen.add("${c.siteKey}:${c.vodId}")) {
+                next.add(c)
             }
         }
+        if (next == items) return
+        items.clear()
+        items.addAll(next)
+        seenKeys.clear()
+        seenKeys.addAll(nextSeen)
         notifyDataSetChanged()
     }
+
+    fun itemAt(position: Int): CardEntry? = items.getOrNull(position)
+
+    fun indexOfKey(siteKey: String, vodId: String): Int =
+        items.indexOfFirst { it.siteKey == siteKey && it.vodId == vodId }
 
     /** Incrementally append next-page items without disturbing current D-pad focus. */
     fun append(more: List<CardEntry>): Int {
@@ -211,11 +221,16 @@ class VodRowAdapter(
     private val seenKeys = HashSet<String>()
 
     fun submit(list: List<CardEntry>) {
-        items.clear()
-        seenKeys.clear()
+        val next = ArrayList<CardEntry>()
+        val nextSeen = HashSet<String>()
         for (c in list) {
-            if (seenKeys.add("${c.siteKey}:${c.vodId}")) items.add(c)
+            if (nextSeen.add("${c.siteKey}:${c.vodId}")) next.add(c)
         }
+        if (next == items) return
+        items.clear()
+        items.addAll(next)
+        seenKeys.clear()
+        seenKeys.addAll(nextSeen)
         notifyDataSetChanged()
     }
 
@@ -267,6 +282,7 @@ class ContinueAdapter(
     private var items: List<HistoryEntry> = emptyList()
 
     fun submit(list: List<HistoryEntry>) {
+        if (items == list) return
         items = list
         notifyDataSetChanged()
     }
@@ -320,8 +336,10 @@ class ChannelTabAdapter(
         private set
 
     fun submit(list: List<CategoryItem>, selected: Int = 0) {
+        val sel = selected.coerceIn(0, (list.size - 1).coerceAtLeast(0))
+        if (items == list && selectedPos == sel) return
         items = list
-        selectedPos = selected.coerceIn(0, (list.size - 1).coerceAtLeast(0))
+        selectedPos = sel
         notifyDataSetChanged()
     }
 
@@ -362,10 +380,22 @@ class ChipAdapter(
     private var items: List<String> = emptyList()
     var selectedPos: Int = -1
         private set
+    var focusedPos: Int = -1
+        private set
 
     fun submit(list: List<String>, selected: Int = -1) {
+        if (items == list) {
+            if (selectedPos != selected) {
+                val old = selectedPos
+                selectedPos = selected
+                if (old in items.indices) notifyItemChanged(old)
+                if (selected in items.indices) notifyItemChanged(selected)
+            }
+            return
+        }
         items = list
         selectedPos = selected
+        focusedPos = -1
         notifyDataSetChanged()
     }
 
@@ -388,6 +418,12 @@ class ChipAdapter(
         holder.tv.text = label
         holder.tv.isSelected = (position == selectedPos)
         holder.tv.setOnClickListener { onClick(position, label) }
+        holder.tv.setOnFocusChangeListener { _, hasFocus ->
+            if (hasFocus) {
+                val p = holder.bindingAdapterPosition
+                if (p != RecyclerView.NO_POSITION) focusedPos = p
+            }
+        }
     }
 
     class VH(v: View) : RecyclerView.ViewHolder(v) {
@@ -403,6 +439,7 @@ class SuggestAdapter(
     private var items: List<SuggestItem> = emptyList()
 
     fun submit(list: List<SuggestItem>) {
+        if (items == list) return
         items = list
         notifyDataSetChanged()
     }

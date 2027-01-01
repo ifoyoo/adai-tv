@@ -4,6 +4,8 @@ import android.os.Build
 import android.content.Context
 import android.os.Bundle
 import android.view.View
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
@@ -31,6 +33,7 @@ class SettingsActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
         setContentView(R.layout.activity_settings)
 
         etUrl = findViewById(R.id.etConfigUrl)
@@ -43,6 +46,9 @@ class SettingsActivity : AppCompatActivity() {
         tvSysInfo = findViewById(R.id.tvSysInfo)
 
         etUrl.setText(AdaiApp.instance.store.configUrl)
+        etUrl.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus) hideSoftKeyboard()
+        }
 
         findViewById<View>(R.id.btnSetBack).setOnClickListener { finish() }
 
@@ -122,6 +128,16 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         refreshLabels()
+        val firstButton = findViewById<View>(R.id.btnSaveUrl)
+        firstButton.postDelayed({ firstButton.requestFocus() }, 100)
+    }
+
+    private fun hideSoftKeyboard() {
+        try {
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.hideSoftInputFromWindow(etUrl.windowToken, 0)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun refreshLabels() {
@@ -131,7 +147,9 @@ class SettingsActivity : AppCompatActivity() {
         } else {
             "解码：硬解优先"
         }
+        btnDecode.isSelected = store.preferSoftwareDecode
         btnAspect.text = "画面：${UiFmt.aspectLabel(store.aspectMode)}"
+        btnAspect.isSelected = store.aspectMode != 0
         btnAdFilter.text = if (store.adFilterEnabled) "智能去广告：已开启" else "智能去广告：已关闭"
         btnAdFilter.isSelected = store.adFilterEnabled
         val diskMb = PosterLoader.diskCacheSizeBytes() / (1024.0 * 1024.0)
@@ -141,6 +159,7 @@ class SettingsActivity : AppCompatActivity() {
         val liveCnt = AdaiApp.instance.currentConfig?.lives?.size ?: 0
         btnSite.text = "当前影视站：${site?.name ?: "未加载"}"
         btnUiScale.text = "界面字号：${UiScale.label(store.uiScale)}"
+        btnUiScale.isSelected = store.uiScale != 0
 
         val rt = Runtime.getRuntime()
         val usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
