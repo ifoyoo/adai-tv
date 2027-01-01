@@ -449,6 +449,114 @@ def print_stats() -> None:
         conn.close()
 
 
+def run_enrich_meta(limit: int = 0, batch_size: int = 20, workers: int = 4) -> None:
+    """Backfill aliases / English title / real vod_class for existing vods from their upstream sources."""
+    t0 = time.monotonic()
+    sources = {s["key"]: s for s in db.load_sources()}
+    conn = db.connect_db()
+    try:
+        rows = conn.execute(
+            """
+            SELECT v.id, vs.source_key, vs.remote_vod_id
+            FROM vods v JOIN vod_sources vs ON vs.vod_id = v.id
+            WHERE (COALESCE(v.vod_sub,'') = '' OR COALESCE(v.vod_class,'') = '' OR COALESCE(v.vod_en,'') = '')
+              AND vs.remote_vod_id != ''
+            ORDER BY v.hot_score DESC, v.id, vs.source_priority
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+    per_src = {}
+    seen_vids = set()
+    for r in rows:
+        vid = r["id"]
+        if limit and len(seen_vids) >= limit and vid not in seen_vids:
+            continue
+        seen_vids.add(vid)
+        src = sources.get(r["source_key"])
+        remote = str(r["remote_vod_id"] or "").strip()
+        if not src or not remote:
+            continue
+        m = per_src.setdefault(r["source_key"], {})
+        if remote not in m:
+            m[remote] = vid
+    tasks = []
+    for key, mapping in per_src.items():
+        src = sources.get(key)
+        if not src:
+            continue
+        ids = list(mapping.keys())
+        for i in range(0, len(ids), batch_size):
+            tasks.append((src, ids[i:i + batch_size]))
+    log(f"Enrich meta: vods={len(seen_vids)} sources={len(per_src)} batches={len(tasks)}")
+
+    def process(task):
+        src, ids = task
+        session = db.make_http_session(pool_size=2)
+        try:
+            data, _ = db.fetch_source_json(
+                session, src["api"], {"ac": "detail", "ids": ",".join(ids)}, timeout=(2.5, 6.0)
+            )
+        except Exception:
+            data = None
+        finally:
+            try:
+                session.close()
+            except Exception:
+                pass
+        if not data or not isinstance(data.get("list"), list) or not data["list"]:
+            return 0
+        items = [x for x in data["list"] if isinstance(x, dict) and x.get("vod_name")]
+        if not items:
+            return 0
+        conn2 = db.connect_db()
+        try:
+            return len(db.upsert_items(conn2, src, items, force_kids=False, allow_unclassified=True))
+        except Exception:
+            return 0
+        finally:
+            conn2.close()
+
+    done = 0
+    updated = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futs = [ex.submit(process, t) for t in tasks]
+        for f in concurrent.futures.as_completed(futs):
+            done += 1
+            try:
+                updated += int(f.result() or 0)
+            except Exception:
+                pass
+            if done % 50 == 0:
+                log(f"  enrich progress {done}/{len(tasks)} updated={updated}")
+    log(f"Enrich meta done: batches={done} updated_rows={updated} elapsed={time.monotonic() - t0:.1f}s")
+    run_reconcile()
+
+
+def print_search_report(limit: int = 30) -> None:
+    """Internal-only CLI report for zero/low hit searches (no web dashboard)."""
+    conn = db.connect_db()
+    try:
+        zero = conn.execute(
+            "SELECT keyword, COUNT(*) AS n, MAX(ts) AS t FROM search_log WHERE total_hits = 0 "
+            "GROUP BY keyword ORDER BY n DESC, t DESC LIMIT ?", (limit,)
+        ).fetchall()
+        low = conn.execute(
+            "SELECT keyword, COUNT(*) AS n, MIN(total_hits) AS m, MAX(ts) AS t FROM search_log "
+            "WHERE total_hits BETWEEN 1 AND 3 GROUP BY keyword ORDER BY n DESC, t DESC LIMIT ?", (limit,)
+        ).fetchall()
+        total = conn.execute("SELECT COUNT(*) FROM search_log").fetchone()[0]
+    finally:
+        conn.close()
+    print(f"search_log total={total}")
+    print("--- zero-hit searches ---")
+    for r in zero:
+        print(f"  {r['keyword']}  x{r['n']}  last={time.strftime('%m-%d %H:%M', time.localtime(r['t']))}")
+    print("--- low-hit searches (1-3) ---")
+    for r in low:
+        print(f"  {r['keyword']}  x{r['n']}  min={r['m']}  last={time.strftime('%m-%d %H:%M', time.localtime(r['t']))}")
+
+
 def run_warm_probes(limit: int = 30) -> None:
     """Nightly pre-warm of cached line probes for the hottest titles."""
     import agg
@@ -497,6 +605,11 @@ def main() -> None:
     parser.add_argument("--prune-cache", action="store_true", help="Prune image cache directory")
     parser.add_argument("--warm-probes", action="store_true", help="Pre-warm playback line probes for hot titles")
     parser.add_argument("--warm-limit", type=int, default=30, help="Number of hot titles for --warm-probes")
+    parser.add_argument("--enrich-meta", action="store_true", help="Backfill aliases / vod_class from upstream sources")
+    parser.add_argument("--enrich-limit", type=int, default=0, help="Max vods for --enrich-meta (0 = all missing)")
+    parser.add_argument("--enrich-batch", type=int, default=20, help="Batch size of upstream ids for --enrich-meta")
+    parser.add_argument("--enrich-workers", type=int, default=4, help="Workers for --enrich-meta")
+    parser.add_argument("--search-report", action="store_true", help="Print internal zero/low-hit search report")
     parser.add_argument("--stats", action="store_true", help="Print DB stats")
     parser.add_argument("--pages", type=int, default=12, help="Pages per source for --init")
     args = parser.parse_args()
@@ -514,6 +627,7 @@ def main() -> None:
     if args.stats and not (
         args.init or args.rebuild or args.incremental or args.kids
         or args.classics or args.index_titles or args.reconcile or args.prune_cache or args.warm_probes
+        or args.enrich_meta or args.search_report
     ):
         print_stats()
         return
@@ -547,6 +661,10 @@ def main() -> None:
             prune_img_cache()
         if args.warm_probes:
             run_warm_probes(limit=args.warm_limit)
+        if args.enrich_meta:
+            run_enrich_meta(limit=args.enrich_limit, batch_size=args.enrich_batch, workers=args.enrich_workers)
+        if args.search_report:
+            print_search_report()
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         lock_fd.close()

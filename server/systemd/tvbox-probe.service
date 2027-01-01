@@ -8,6 +8,6 @@ WorkingDirectory=/srv/apps/tvbox
 Environment=PYTHONUNBUFFERED=1
 Environment=TVBOX_APP_DIR=/srv/apps/tvbox
 Environment=TVBOX_DATA_DIR=/srv/data/tvbox
-ExecStart=/usr/bin/python3 /srv/apps/tvbox/sync.py --warm-probes --warm-limit 30
+ExecStart=/usr/bin/python3 /srv/apps/tvbox/sync.py --warm-probes --warm-limit 60
 Nice=10
 MemoryMax=180M

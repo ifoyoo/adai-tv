@@ -442,12 +442,19 @@ def init_db() -> None:
                 source_key  TEXT DEFAULT '',
                 ok          INTEGER NOT NULL DEFAULT 0,
                 startup_ms  INTEGER DEFAULT 0,
+                width       INTEGER DEFAULT 0,
+                height      INTEGER DEFAULT 0,
                 ts          INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (vod_id, route_key)
             );
             CREATE INDEX IF NOT EXISTS idx_line_reports_vod ON line_reports(vod_id);
             """
         )
+        lcols = {r[1] for r in conn.execute("PRAGMA table_info(line_reports)").fetchall()}
+        if "width" not in lcols:
+            conn.execute("ALTER TABLE line_reports ADD COLUMN width INTEGER DEFAULT 0")
+        if "height" not in lcols:
+            conn.execute("ALTER TABLE line_reports ADD COLUMN height INTEGER DEFAULT 0")
         conn.commit()
     finally:
         conn.close()

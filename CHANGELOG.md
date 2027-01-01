@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.11.0
+
+- Search metadata backfill: `sync.py --enrich-meta` refreshes `vod_sub` aliases / `vod_en` / real `vod_class` for existing vods from upstream via batched `ids=` requests; internal `sync.py --search-report` prints zero/low-hit searches (CLI only, no public endpoint).
+- Line health reporting now also carries client `width/height` from the player; server stores it in `line_reports` and uses client-reported resolution as quality fallback when VPS probe has no resolution (e.g. media playlists without master playlist metadata).
+- Nightly warm probe limit raised from 30 to 60 hot titles (`tvbox-probe.service`).
+
 ## v1.10.0
 
 - P1/P2 resource optimization: Player now has 8s startup and 6s rebuffer watchdogs that auto-switch to the next best route preserving position; buffer tuning keeps the 12MB cap while lowering startup waits (8s min / 20s max / 1s playback buffer / 2s after rebuffer); failover follows server route order instead of hardcoding relay routes.

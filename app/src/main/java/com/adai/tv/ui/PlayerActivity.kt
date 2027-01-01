@@ -96,6 +96,8 @@ class PlayerActivity : AppCompatActivity() {
     private var firstFrameRendered: Boolean = false
     private var routeStartedAt: Long = 0L
     private var routeOutcomeReported: Boolean = false
+    private var currentVideoWidth: Int = 0
+    private var currentVideoHeight: Int = 0
 
     private val handler = Handler(Looper.getMainLooper())
     private val clockFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
@@ -229,6 +231,8 @@ class PlayerActivity : AppCompatActivity() {
         firstFrameRendered = false
         routeOutcomeReported = false
         routeStartedAt = SystemClock.elapsedRealtime()
+        currentVideoWidth = 0
+        currentVideoHeight = 0
         if (resetTried) triedRoutes.clear()
         triedRoutes.add(routeIdx)
         videoResLabel = ""
@@ -247,10 +251,15 @@ class PlayerActivity : AppCompatActivity() {
             private var appliedStartSeek = false
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
+                currentVideoWidth = videoSize.width
+                currentVideoHeight = videoSize.height
                 val label = UiFmt.resolutionLabel(videoSize.height)
                 if (label.isNotEmpty() && label != videoResLabel) {
                     videoResLabel = label
                     refreshHudButtons()
+                }
+                if (firstFrameRendered && routeOutcomeReported) {
+                    reportRouteOutcome(true)
                 }
             }
 
@@ -362,7 +371,9 @@ class PlayerActivity : AppCompatActivity() {
         val site = AdaiApp.instance.currentConfig?.sites?.firstOrNull { it.key == siteKey }
             ?: AdaiApp.instance.activeSite() ?: return
         val elapsed = (SystemClock.elapsedRealtime() - routeStartedAt).coerceAtLeast(0L)
-        reportScope.launch { TvBoxApi.reportLine(site, v.id, key, ok, elapsed) }
+        reportScope.launch {
+            TvBoxApi.reportLine(site, v.id, key, ok, elapsed, currentVideoWidth, currentVideoHeight)
+        }
     }
 
     private fun tryAutoNextRoute(preservePosMs: Long): Boolean {

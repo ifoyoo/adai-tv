@@ -541,6 +541,13 @@ def _route_entry_sort_key(entry, health_map, now: int, max_ep: int, reports=None
     if qrank == 0 and not probe:
         qhint = _quality_hint_from_url(sr["vod_play_url"])
         qrank = _quality_rank_from_label(qhint[0])
+    if client and client["ok"] == 1 and recent_ok:
+        try:
+            ch = int(client["height"] or 0) if "height" in client.keys() else 0
+        except Exception:
+            ch = 0
+        if ch > 0:
+            qrank = max(qrank, _quality_rank_from_label(_quality_label_from_height(ch)))
     ttfb = int(probe["ttfb_ms"] or 0) if (probe and probe["playable"]) else 9999
     speed = int(probe["speed_kb_s"] or 0) if (probe and probe["playable"]) else 0
     ep = sr["episode_count"] or 1
@@ -1717,6 +1724,10 @@ class TVBoxHandler(BaseHTTPRequestHandler):
             ok = 1 if (q.get("ok", ["0"])[0] or "").strip() in ("1", "true", "True") else 0
             ms_raw = (q.get("ms", ["0"])[0] or "0").strip()
             ms = int(ms_raw) if ms_raw.isdigit() else 0
+            w_raw = (q.get("w", ["0"])[0] or "0").strip()
+            h_raw = (q.get("h", ["0"])[0] or "0").strip()
+            rw = int(w_raw) if w_raw.isdigit() else 0
+            rh = int(h_raw) if h_raw.isdigit() else 0
             if not vid_raw.isdigit() or not re.fullmatch(r"[A-Za-z0-9_\-|]{1,80}", route_key):
                 self._send_json({"code": 0, "msg": "invalid report"})
                 return
@@ -1725,13 +1736,16 @@ class TVBoxHandler(BaseHTTPRequestHandler):
                 with conn:
                     conn.execute(
                         """
-                        INSERT INTO line_reports (vod_id, route_key, source_key, ok, startup_ms, ts)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                        INSERT INTO line_reports (vod_id, route_key, source_key, ok, startup_ms, width, height, ts)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(vod_id, route_key) DO UPDATE SET
                             source_key = excluded.source_key, ok = excluded.ok,
-                            startup_ms = excluded.startup_ms, ts = excluded.ts
+                            startup_ms = excluded.startup_ms,
+                            width = CASE WHEN excluded.width > 0 THEN excluded.width ELSE width END,
+                            height = CASE WHEN excluded.height > 0 THEN excluded.height ELSE height END,
+                            ts = excluded.ts
                         """,
-                        (int(vid_raw), route_key, route_key.split("|")[0], ok, ms, int(time.time())),
+                        (int(vid_raw), route_key, route_key.split("|")[0], ok, ms, rw, rh, int(time.time())),
                     )
             finally:
                 conn.close()

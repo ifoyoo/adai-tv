@@ -239,14 +239,24 @@ object TvBoxApi {
     }
 
     /** Report technical playback outcome of a specific route (never used for content popularity). */
-    suspend fun reportLine(site: SiteConfig, vodId: String, routeKey: String, ok: Boolean, startupMs: Long) {
+    suspend fun reportLine(
+        site: SiteConfig,
+        vodId: String,
+        routeKey: String,
+        ok: Boolean,
+        startupMs: Long,
+        width: Int = 0,
+        height: Int = 0
+    ) {
         try {
             val params = mapOf(
                 "ac" to "line_report",
                 "id" to vodId,
                 "key" to routeKey,
                 "ok" to if (ok) "1" else "0",
-                "ms" to startupMs.coerceAtLeast(0L).toString()
+                "ms" to startupMs.coerceAtLeast(0L).toString(),
+                "w" to width.coerceAtLeast(0).toString(),
+                "h" to height.coerceAtLeast(0).toString()
             )
             extractJsonObject(fetchString(buildApiUrl(site.api, params)))
         } catch (_: Throwable) {
