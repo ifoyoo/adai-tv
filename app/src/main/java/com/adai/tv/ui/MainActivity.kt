@@ -45,7 +45,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnSite: TextView
     private lateinit var tvTopPageHint: TextView
     private lateinit var rvChannels: RecyclerView
+    private lateinit var filterBar: View
     private lateinit var rvSubChannels: RecyclerView
+    private lateinit var btnSortFilter: TextView
+    private lateinit var btnYearFilter: TextView
     private lateinit var continueSection: View
     private lateinit var rvContinue: RecyclerView
     private lateinit var rvVods: RecyclerView
@@ -64,9 +67,26 @@ class MainActivity : AppCompatActivity() {
 
     private var primaryChannels: List<PrimaryChannel> = emptyList()
     private val lastSubPosByPrimary = HashMap<Int, Int>()
+    private var isAdaiCurated: Boolean = false
     private var currentPrimaryPos: Int = 0
     private var currentCatId: Int = 0 // 0 = Home recommendations
+    private var sortIdx: Int = 0
+    private var yearIdx: Int = 0
     private var windowStartPage: Int = 1
+
+    private val sortOptions = listOf(
+        "hot" to "⇅ 热门",
+        "new" to "⇅ 最新",
+        "classic" to "⇅ 经典"
+    )
+    private val yearOptions = listOf(
+        "" to "全部年份",
+        "2026" to "2026年",
+        "2025" to "2025年",
+        "2024" to "2024年",
+        "2020-2023" to "2020-23",
+        "classic" to "经典老片"
+    )
     private var currentPage: Int = 1
     private var totalPages: Int = 1
     private var totalItems: Int = 0
@@ -84,7 +104,10 @@ class MainActivity : AppCompatActivity() {
         btnSite = findViewById(R.id.btnSite)
         tvTopPageHint = findViewById(R.id.tvTopPageHint)
         rvChannels = findViewById(R.id.rvChannels)
+        filterBar = findViewById(R.id.filterBar)
         rvSubChannels = findViewById(R.id.rvSubChannels)
+        btnSortFilter = findViewById(R.id.btnSortFilter)
+        btnYearFilter = findViewById(R.id.btnYearFilter)
         continueSection = findViewById(R.id.continueSection)
         rvContinue = findViewById(R.id.rvContinue)
         rvVods = findViewById(R.id.rvVods)
@@ -120,6 +143,18 @@ class MainActivity : AppCompatActivity() {
             if (AdaiApp.instance.currentConfig == null) bootstrapConfig() else loadPage(currentCatId, currentPage)
         }
         btnSite.setOnClickListener { cycleSite() }
+        btnSortFilter.setOnClickListener {
+            if (currentCatId == 0) return@setOnClickListener
+            sortIdx = (sortIdx + 1) % sortOptions.size
+            refreshFilterPills()
+            loadPage(currentCatId, 1, focusGridTop = false)
+        }
+        btnYearFilter.setOnClickListener {
+            if (currentCatId == 0) return@setOnClickListener
+            yearIdx = (yearIdx + 1) % yearOptions.size
+            refreshFilterPills()
+            loadPage(currentCatId, 1, focusGridTop = false)
+        }
 
         btnPrevPage.setOnClickListener {
             if (currentCatId != 0 && windowStartPage > 1) {
@@ -275,12 +310,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Organize our 19 curated Adai channels into a clutter-free 7-tab top bar + contextual sub-filters.
+     * Organize curated Adai channels into a clutter-free 7-tab top bar + orthogonal genre / sort / year filters.
      * Falls back gracefully to flat tabs for any third-party tvbox.json subscription.
      */
     private fun buildPrimaryChannels(rawCats: List<CategoryItem>): List<PrimaryChannel> {
         val byId = rawCats.associateBy { it.id }
-        val isAdaiCurated = byId.containsKey(10) && byId.containsKey(21) && byId.containsKey(31)
+        isAdaiCurated = byId.containsKey(10) && byId.containsKey(21) && byId.containsKey(31)
 
         val result = ArrayList<PrimaryChannel>()
         result.add(PrimaryChannel("首页", 0))
@@ -292,40 +327,38 @@ class MainActivity : AppCompatActivity() {
             return result
         }
 
-        // 1. 电影 (with clean sub-filter strip)
+        // 1. 电影 (pure genres; sort & year live orthogonally on the right)
         val movieSubs = listOfNotNull(
-            byId[10]?.let { CategoryItem(10, "热门") },
-            byId[2]?.let { CategoryItem(2, "最新") },
+            byId[2]?.let { CategoryItem(2, "全部") },
             byId[21]?.let { CategoryItem(21, "动作") },
             byId[22]?.let { CategoryItem(22, "喜剧") },
             byId[23]?.let { CategoryItem(23, "科幻") },
             byId[24]?.let { CategoryItem(24, "剧情") },
             byId[25]?.let { CategoryItem(25, "爱情") },
-            byId[26]?.let { CategoryItem(26, "恐怖悬疑") },
+            byId[26]?.let { CategoryItem(26, "悬疑恐怖") },
             byId[27]?.let { CategoryItem(27, "动画电影") }
         )
-        result.add(PrimaryChannel("电影", movieSubs.firstOrNull()?.id ?: 2, movieSubs))
+        result.add(PrimaryChannel("电影", 2, movieSubs))
 
-        // 2. 电视剧 (with clean sub-filter strip)
+        // 2. 电视剧 (pure region genres; sort & year live orthogonally on the right)
         val dramaSubs = listOfNotNull(
-            byId[11]?.let { CategoryItem(11, "热播") },
-            byId[3]?.let { CategoryItem(3, "最新") },
+            byId[3]?.let { CategoryItem(3, "全部") },
             byId[31]?.let { CategoryItem(31, "国产剧") },
             byId[32]?.let { CategoryItem(32, "欧美剧") },
             byId[33]?.let { CategoryItem(33, "日韩剧") },
             byId[34]?.let { CategoryItem(34, "港台剧") }
         )
-        result.add(PrimaryChannel("电视剧", dramaSubs.firstOrNull()?.id ?: 3, dramaSubs))
+        result.add(PrimaryChannel("电视剧", 3, dramaSubs))
 
         // 3. 动画片 (kids)
         if (byId.containsKey(1)) {
             result.add(PrimaryChannel("动画片", 1))
         }
 
-        // 4. 动漫 (with 动画电影 shortcut)
+        // 4. 动漫
         if (byId.containsKey(4)) {
             val animeSubs = listOfNotNull(
-                CategoryItem(4, "最新番剧"),
+                CategoryItem(4, "全部番剧"),
                 byId[27]?.let { CategoryItem(27, "动画电影") }
             )
             result.add(PrimaryChannel("动漫", 4, if (animeSubs.size > 1) animeSubs else emptyList()))
@@ -338,19 +371,45 @@ class MainActivity : AppCompatActivity() {
         return result
     }
 
+    private fun currentSortParam(): String = if (isAdaiCurated) sortOptions[sortIdx].first else ""
+    private fun currentYearParam(): String = if (isAdaiCurated) yearOptions[yearIdx].first else ""
+
+    private fun refreshFilterPills() {
+        btnSortFilter.text = sortOptions[sortIdx].second
+        btnSortFilter.isSelected = sortIdx != 0
+        btnYearFilter.text = yearOptions[yearIdx].second
+        btnYearFilter.isSelected = yearIdx != 0
+    }
+
     private fun selectPrimaryChannel(pos: Int) {
         val ch = primaryChannels.getOrNull(pos) ?: return
+        val changedPrimary = pos != currentPrimaryPos
         currentPrimaryPos = pos
-        if (ch.subFilters.isNotEmpty()) {
-            val savedSub = (lastSubPosByPrimary[pos] ?: 0).coerceIn(0, ch.subFilters.size - 1)
-            rvSubChannels.visibility = View.VISIBLE
-            subAdapter.submit(ch.subFilters, savedSub)
-            rvSubChannels.scrollToPosition(savedSub)
-            val targetCatId = ch.subFilters[savedSub].id
-            loadPage(targetCatId, 1, focusGridTop = false)
+        if (changedPrimary) {
+            sortIdx = 0
+            yearIdx = 0
+        }
+        refreshFilterPills()
+
+        if (ch.defaultCatId == 0) {
+            filterBar.visibility = View.GONE
+            loadPage(0, 1, focusGridTop = false)
         } else {
-            rvSubChannels.visibility = View.GONE
-            loadPage(ch.defaultCatId, 1, focusGridTop = false)
+            val hasSubs = ch.subFilters.isNotEmpty()
+            val showSortYear = isAdaiCurated
+            filterBar.visibility = if (hasSubs || showSortYear) View.VISIBLE else View.GONE
+            rvSubChannels.visibility = if (hasSubs) View.VISIBLE else View.GONE
+            btnSortFilter.visibility = if (showSortYear) View.VISIBLE else View.GONE
+            btnYearFilter.visibility = if (showSortYear) View.VISIBLE else View.GONE
+
+            if (hasSubs) {
+                val savedSub = (lastSubPosByPrimary[pos] ?: 0).coerceIn(0, ch.subFilters.size - 1)
+                subAdapter.submit(ch.subFilters, savedSub)
+                rvSubChannels.scrollToPosition(savedSub)
+                loadPage(ch.subFilters[savedSub].id, 1, focusGridTop = false)
+            } else {
+                loadPage(ch.defaultCatId, 1, focusGridTop = false)
+            }
         }
         refreshContinueStrip()
     }
@@ -385,12 +444,15 @@ class MainActivity : AppCompatActivity() {
                 primaryChannels = buildPrimaryChannels(home.categories)
                 currentPrimaryPos = 0
                 currentCatId = 0
+                sortIdx = 0
+                yearIdx = 0
                 windowStartPage = 1
                 currentPage = 1
                 totalPages = 1
                 totalItems = home.items.size
 
-                rvSubChannels.visibility = View.GONE
+                filterBar.visibility = View.GONE
+                refreshFilterPills()
                 primaryAdapter.submit(
                     primaryChannels.mapIndexed { idx, p -> CategoryItem(idx, p.label) },
                     0
@@ -428,12 +490,14 @@ class MainActivity : AppCompatActivity() {
         emptyBox.visibility = View.GONE
         pagerBar.visibility = View.GONE
 
+        val reqSort = currentSortParam()
+        val reqYear = currentYearParam()
         loadJob = scope.launch {
             try {
                 val vodPage = if (catId == 0) {
                     TvBoxApi.fetchHome(site)
                 } else {
-                    TvBoxApi.fetchCategory(site, catId, currentPage)
+                    TvBoxApi.fetchCategory(site, catId, currentPage, reqSort, reqYear)
                 }
                 totalPages = vodPage.pageCount.coerceAtLeast(1)
                 totalItems = vodPage.total
@@ -443,7 +507,7 @@ class MainActivity : AppCompatActivity() {
                 updatePagerBar()
                 showLoading(false)
                 if (vodPage.items.isEmpty()) {
-                    showError("该分类暂无内容")
+                    showError(if (reqYear.isNotEmpty()) "当前年份筛选下暂无影片，可切换回「全部年份」" else "该分类暂无内容")
                 }
             } catch (e: Throwable) {
                 showLoading(false)
@@ -466,6 +530,8 @@ class MainActivity : AppCompatActivity() {
         val site = AdaiApp.instance.activeSite() ?: return
         if (currentCatId == 0 || isLoadingMore || currentPage >= totalPages) return
         val catId = currentCatId
+        val reqSort = currentSortParam()
+        val reqYear = currentYearParam()
         val nextPage = currentPage + 1
         isLoadingMore = true
         loadMoreFailed = false
@@ -474,8 +540,10 @@ class MainActivity : AppCompatActivity() {
         loadMoreJob?.cancel()
         loadMoreJob = scope.launch {
             try {
-                val vodPage = TvBoxApi.fetchCategory(site, catId, nextPage)
-                if (catId != currentCatId) return@launch
+                val vodPage = TvBoxApi.fetchCategory(site, catId, nextPage, reqSort, reqYear)
+                if (catId != currentCatId || reqSort != currentSortParam() || reqYear != currentYearParam()) {
+                    return@launch
+                }
                 totalPages = vodPage.pageCount.coerceAtLeast(nextPage)
                 if (vodPage.total > 0) totalItems = vodPage.total
                 vodAdapter.append(vodPage.items.map {
@@ -496,7 +564,11 @@ class MainActivity : AppCompatActivity() {
     private fun scrollToGridTop(focusTabs: Boolean) {
         rvVods.scrollToPosition(0)
         if (focusTabs) {
-            val targetRv = if (rvSubChannels.visibility == View.VISIBLE) rvSubChannels else rvChannels
+            val targetRv = if (filterBar.visibility == View.VISIBLE && rvSubChannels.visibility == View.VISIBLE) {
+                rvSubChannels
+            } else {
+                rvChannels
+            }
             val pos = if (targetRv === rvSubChannels) subAdapter.selectedPos else currentPrimaryPos
             targetRv.post {
                 targetRv.findViewHolderForAdapterPosition(pos)?.itemView?.requestFocus()

@@ -104,12 +104,37 @@ object TvBoxApi {
         parseVodPage(extractJsonObject(fetchString(url)))
     }
 
-    suspend fun fetchCategory(site: SiteConfig, typeId: Int, page: Int): VodPage = withContext(Dispatchers.IO) {
-        val url = buildApiUrl(
-            site.api,
-            mapOf("ac" to "detail", "t" to typeId.toString(), "pg" to page.toString())
-        )
+    suspend fun fetchCategory(
+        site: SiteConfig,
+        typeId: Int,
+        page: Int,
+        sort: String = "",
+        year: String = ""
+    ): VodPage = withContext(Dispatchers.IO) {
+        val params = LinkedHashMap<String, String>()
+        params["ac"] = "detail"
+        params["t"] = typeId.toString()
+        params["pg"] = page.toString()
+        if (sort.isNotEmpty()) params["sort"] = sort
+        if (year.isNotEmpty()) params["year"] = year
+        val url = buildApiUrl(site.api, params)
         parseVodPage(extractJsonObject(fetchString(url)))
+    }
+
+    suspend fun fetchSuggestions(site: SiteConfig, keyword: String): List<String> = withContext(Dispatchers.IO) {
+        try {
+            val url = buildApiUrl(site.api, mapOf("ac" to "suggest", "wd" to keyword))
+            val obj = extractJsonObject(fetchString(url))
+            val arr = obj.optJSONArray("list") ?: return@withContext emptyList()
+            val out = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i, "").trim()
+                if (s.isNotEmpty()) out.add(s)
+            }
+            out
+        } catch (_: Throwable) {
+            emptyList()
+        }
     }
 
     suspend fun search(site: SiteConfig, keyword: String, page: Int): VodPage = withContext(Dispatchers.IO) {

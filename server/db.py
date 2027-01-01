@@ -66,6 +66,7 @@ DATA_DIR = os.environ.get("TVBOX_DATA_DIR", "/var/lib/tvbox")
 DB_PATH = os.environ.get("TVBOX_DB_PATH", os.path.join(DATA_DIR, "tvbox.db"))
 SOURCES_PATH = os.environ.get("TVBOX_SOURCES_PATH", os.path.join(APP_DIR, "sources.json"))
 KIDS_KEYWORDS_PATH = os.environ.get("TVBOX_KIDS_PATH", os.path.join(APP_DIR, "kids_keywords.json"))
+CLASSICS_PATH = os.environ.get("TVBOX_CLASSICS_PATH", os.path.join(APP_DIR, "classic_seeds.json"))
 SECRET_PATH = os.environ.get("TVBOX_SECRET_PATH", os.path.join(DATA_DIR, "secret.key"))
 IMG_CACHE_DIR = os.environ.get("TVBOX_IMG_CACHE_DIR", os.path.join(DATA_DIR, "cache", "img"))
 
@@ -254,6 +255,15 @@ def load_kids_keywords() -> List[str]:
         return ["小猪佩奇", "汪汪队", "熊出没", "超级飞侠", "喜羊羊", "宝宝巴士", "海绵宝宝", "猫和老鼠"]
 
 
+def load_classic_seeds() -> List[str]:
+    try:
+        with open(CLASSICS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return [str(x).strip() for x in data if str(x).strip()]
+    except Exception:
+        return ["灌篮高手", "地球脉动", "肖申克的救赎", "星际穿越", "流浪地球", "庆余年", "武林外传", "甄嬛传"]
+
+
 def connect_db() -> sqlite3.Connection:
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=15.0)
@@ -349,6 +359,21 @@ def init_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_cat_sub ON vods(cat_id, sub_type, hot_score DESC, id DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_py_abbr ON vods(pinyin_abbr)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_py_full ON vods(pinyin_full)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_year ON vods(vod_year)")
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS title_index (
+                norm_title  TEXT PRIMARY KEY,
+                title       TEXT NOT NULL,
+                pinyin_abbr TEXT NOT NULL,
+                pinyin_full TEXT NOT NULL,
+                weight      INTEGER DEFAULT 1,
+                updated_at  INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tidx_abbr ON title_index(pinyin_abbr);
+            CREATE INDEX IF NOT EXISTS idx_tidx_full ON title_index(pinyin_full);
+            """
+        )
         conn.commit()
     finally:
         conn.close()
@@ -401,6 +426,152 @@ def backfill_pinyin(conn: sqlite3.Connection, force: bool = False) -> int:
     with conn:
         conn.executemany("UPDATE vods SET pinyin_abbr = ?, pinyin_full = ? WHERE id = ?", updates)
     return len(updates)
+
+
+def _clean_index_title(raw_name: str) -> str:
+    s = unicodedata.normalize("NFKC", str(raw_name or "")).strip()
+    s = _RE_BRACKET_NOISE.sub("", s).strip()
+    s = _RE_SUFFIX_NOISE.sub("", s).strip()
+    return s[:80]
+
+
+def upsert_title_index(conn: sqlite3.Connection, entries: Iterable[Tuple[str, str, int]]) -> int:
+    """Batch-upsert lightweight (title, type_name, weight) records into title_index."""
+    now = int(time.time())
+    dedup: Dict[str, Tuple[str, str, str, int]] = {}
+    for raw_name, raw_type, w in entries:
+        if raw_type and any(k in raw_type for k in JUNK_TYPE_KEYWORDS):
+            continue
+        title = _clean_index_title(raw_name)
+        if not title or len(title) < 2:
+            continue
+        if any(k in title for k in TITLE_JUNK_KEYWORDS) or any(k in title for k in NSFW_KEYWORDS):
+            continue
+        norm = normalize_title(title)
+        if not norm or len(norm) < 2:
+            continue
+        abbr, full = compute_pinyin(title)
+        if not abbr:
+            continue
+        prev = dedup.get(norm)
+        if prev is None:
+            dedup[norm] = (title, abbr, full, max(1, int(w)))
+        else:
+            better_title = title if 2 <= len(title) < len(prev[0]) else prev[0]
+            dedup[norm] = (better_title, prev[1], prev[2], prev[3] + max(1, int(w)))
+
+    if not dedup:
+        return 0
+
+    rows = [(norm, t, abbr, full, w, now) for norm, (t, abbr, full, w) in dedup.items()]
+    with conn:
+        conn.executemany(
+            """
+            INSERT INTO title_index (norm_title, title, pinyin_abbr, pinyin_full, weight, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(norm_title) DO UPDATE SET
+                title      = CASE WHEN length(excluded.title) < length(title) AND length(excluded.title) >= 2 THEN excluded.title ELSE title END,
+                weight     = MIN(100, weight + excluded.weight),
+                updated_at = excluded.updated_at
+            """,
+            rows,
+        )
+    return len(rows)
+
+
+def sync_vods_to_title_index(conn: sqlite3.Connection) -> int:
+    """Mirror all playable local vods into title_index with higher weight."""
+    rows = conn.execute(
+        "SELECT norm_title, vod_name, pinyin_abbr, pinyin_full, source_count FROM vods WHERE norm_title != '' AND pinyin_abbr != ''"
+    ).fetchall()
+    if not rows:
+        return 0
+    now = int(time.time())
+    payload = []
+    for r in rows:
+        t = _clean_index_title(r["vod_name"]) or r["vod_name"]
+        w = max(3, int(r["source_count"] or 1) * 3)
+        payload.append((r["norm_title"], t, r["pinyin_abbr"], r["pinyin_full"], w, now))
+    with conn:
+        conn.executemany(
+            """
+            INSERT INTO title_index (norm_title, title, pinyin_abbr, pinyin_full, weight, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(norm_title) DO UPDATE SET
+                title      = CASE WHEN length(excluded.title) < length(title) AND length(excluded.title) >= 2 THEN excluded.title ELSE title END,
+                weight     = MAX(weight, excluded.weight),
+                updated_at = excluded.updated_at
+            """,
+            payload,
+        )
+    return len(payload)
+
+
+def query_suggestions(conn: sqlite3.Connection, wd: str, limit: int = 8) -> List[str]:
+    """Millisecond Pinyin/Chinese title autocomplete from title_index (100k+ catalog)."""
+    q = str(wd or "").strip()
+    if not q:
+        return []
+    key = q.lower()
+    alnum = _RE_ALNUM_ONLY.sub("", key)
+    is_ascii = bool(alnum) and bool(re.fullmatch(r"[a-z0-9\s\-_:：.'\"&+]+", key))
+
+    out: List[str] = []
+    seen = set()
+
+    def _collect(rows):
+        for r in rows:
+            t = r["title"]
+            if t and t not in seen:
+                seen.add(t)
+                out.append(t)
+                if len(out) >= limit:
+                    break
+
+    if is_ascii:
+        pfx = f"{alnum}%"
+        rows = conn.execute(
+            """
+            SELECT title FROM title_index
+            WHERE pinyin_abbr LIKE ? OR pinyin_full LIKE ?
+            ORDER BY (pinyin_abbr = ?) DESC,
+                     (pinyin_abbr LIKE ?) DESC,
+                     (pinyin_full LIKE ?) DESC,
+                     weight DESC,
+                     length(title) ASC
+            LIMIT ?
+            """,
+            (pfx, pfx, alnum, pfx, pfx, limit * 2),
+        ).fetchall()
+        _collect(rows)
+
+        if len(out) < limit and len(alnum) >= 3:
+            any_q = f"%{alnum}%"
+            rows2 = conn.execute(
+                """
+                SELECT title FROM title_index
+                WHERE pinyin_abbr LIKE ? OR pinyin_full LIKE ?
+                ORDER BY (pinyin_abbr LIKE ?) DESC, weight DESC, length(title) ASC
+                LIMIT ?
+                """,
+                (any_q, any_q, any_q, limit * 2),
+            ).fetchall()
+            _collect(rows2)
+    else:
+        pfx = f"{q}%"
+        any_q = f"%{q}%"
+        rows = conn.execute(
+            """
+            SELECT title FROM title_index
+            WHERE title LIKE ?
+            ORDER BY (title = ?) DESC, (title LIKE ?) DESC, weight DESC, length(title) ASC
+            LIMIT ?
+            """,
+            (any_q, q, pfx, limit * 2),
+        ).fetchall()
+        _collect(rows)
+
+    return out[:limit]
 
 
 def clean_text(val: Optional[str], max_len: int = 500) -> str:
@@ -1157,4 +1328,5 @@ def reconcile_db(conn: sqlite3.Connection) -> Tuple[int, int]:
             recomputed += 1
 
     backfill_pinyin(conn, force=False)
+    sync_vods_to_title_index(conn)
     return merged, recomputed

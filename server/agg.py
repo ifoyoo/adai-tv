@@ -446,17 +446,23 @@ def perform_search(wd: str, pg: int, base_url: str) -> Dict:
             # 1. Local SQLite hits immediately (Pinyin initials + full Pinyin + Chinese title + cast)
             local_ids = _local_search_ids(conn, wd, wd_alnum, is_ascii)
 
-            # 2. Only fan out to upstream CMS when local DB has sparse hits on non-abbreviation queries.
-            #    Chinese CMS sites do not understand Pinyin initials (e.g. 'nz', 'lldq'), so skipping
-            #    upstream fan-out makes TV keypad search return in ~5-15ms instead of waiting 3.5s.
-            need_remote = (
-                len(local_ids) < 12
-                and not (is_ascii and len(wd_alnum) <= 6)
-                and len(wd) >= 2
-            )
+            # 2. If Pinyin query has sparse local vods, translate via 100k title_index -> Chinese upstream search!
+            remote_queries: List[str] = []
+            if is_ascii and len(wd_alnum) >= 2 and len(local_ids) < 6:
+                suggs = db.query_suggestions(conn, wd_alnum, limit=4)
+                for sg in suggs:
+                    # Avoid redundant queries like "地球脉动" + "地球脉动第二季"
+                    if not any(prev in sg for prev in remote_queries):
+                        remote_queries.append(sg)
+                    if len(remote_queries) >= 2:
+                        break
+            elif not is_ascii and len(wd) >= 2 and len(local_ids) < 12:
+                remote_queries.append(wd)
+            elif is_ascii and len(wd_alnum) > 6 and len(local_ids) < 8:
+                remote_queries.append(wd)
 
             remote_ids: List[int] = []
-            if need_remote:
+            if remote_queries:
                 health = db.get_source_health_map(conn)
                 now_ts = int(time.time())
                 cur_sources, _, _ = get_sources_snapshot()
@@ -464,18 +470,23 @@ def perform_search(wd: str, pg: int, base_url: str) -> Dict:
                 if not active:
                     active = cur_sources
 
-                def query_one(src: Dict):
+                def query_one(src: Dict, qword: str):
                     data, latency_ms = db.fetch_source_json(
-                        HTTP_SESSION, src["api"], {"ac": "detail", "wd": wd, "pg": 1}, timeout=(1.5, 3.0)
+                        HTTP_SESSION, src["api"], {"ac": "detail", "wd": qword, "pg": 1}, timeout=(1.5, 3.0)
                     )
-                    return src, data, latency_ms
+                    return src, qword, data, latency_ms
 
-                futs = [SEARCH_POOL.submit(query_one, s) for s in active]
+                futs = []
+                # For multi-title auto-translation, query top 6 fastest sources per title to stay crisp (<2s)
+                target_sources = active[:6] if len(remote_queries) > 1 else active
+                for qword in remote_queries:
+                    for s in target_sources:
+                        futs.append(SEARCH_POOL.submit(query_one, s, qword))
                 done, _ = concurrent.futures.wait(futs, timeout=SEARCH_DEADLINE_SEC)
 
                 for f in done:
                     try:
-                        src, data, latency_ms = f.result()
+                        src, qword, data, latency_ms = f.result()
                     except Exception:
                         continue
                     if not data or not isinstance(data.get("list"), list):
@@ -492,24 +503,39 @@ def perform_search(wd: str, pg: int, base_url: str) -> Dict:
             if remote_ids:
                 all_ids = list(dict.fromkeys(local_ids + remote_ids))
                 ph = ",".join("?" for _ in all_ids)
-                like_prefix = f"{wd}%"
-                like_any = f"%{wd}%"
-                norm_wd = db.normalize_title(wd)
-                norm_any = f"%{norm_wd}%" if norm_wd else like_any
+                match_clauses = []
+                match_params: List = []
+                if is_ascii and wd_alnum:
+                    any_alnum = f"%{wd_alnum}%"
+                    match_clauses.extend(["pinyin_abbr LIKE ?", "pinyin_full LIKE ?"])
+                    match_params.extend([any_alnum, any_alnum])
+                for rq in (remote_queries or [wd]):
+                    la = f"%{rq}%"
+                    nw = db.normalize_title(rq)
+                    na = f"%{nw}%" if nw else la
+                    match_clauses.extend(["vod_name LIKE ?", "norm_title LIKE ?", "vod_actor LIKE ?", "vod_director LIKE ?"])
+                    match_params.extend([la, na, la, la])
+
+                primary_q = remote_queries[0] if remote_queries else wd
+                like_prefix = f"{primary_q}%"
+                like_any = f"%{primary_q}%"
+                pfx_alnum = f"{wd_alnum}%" if wd_alnum else "%"
                 ranked = conn.execute(
                     f"""
                     SELECT id FROM vods
                     WHERE id IN ({ph})
-                      AND (vod_name LIKE ? OR norm_title LIKE ? OR vod_actor LIKE ? OR vod_director LIKE ?)
+                      AND ({" OR ".join(match_clauses)})
                     ORDER BY (vod_name = ?) DESC,
+                             (pinyin_abbr = ?) DESC,
                              (vod_name LIKE ?) DESC,
+                             (pinyin_abbr LIKE ?) DESC,
                              (vod_name LIKE ?) DESC,
                              source_count DESC,
                              hot_score DESC,
                              vod_time DESC,
                              id DESC
                     """,
-                    (*all_ids, like_any, norm_any, like_any, like_any, wd, like_prefix, like_any),
+                    (*all_ids, *match_params, primary_q, wd_alnum, like_prefix, pfx_alnum, like_any),
                 ).fetchall()
                 cached_ids = [r["id"] for r in ranked]
             else:
@@ -666,6 +692,7 @@ class TVBoxHandler(BaseHTTPRequestHandler):
             tot = conn.execute("SELECT COUNT(*) FROM vods").fetchone()[0]
             routes = conn.execute("SELECT COUNT(*) FROM vod_sources").fetchone()[0]
             kids = conn.execute("SELECT COUNT(*) FROM vods WHERE is_kids = 1").fetchone()[0]
+            tidx = conn.execute("SELECT COUNT(*) FROM title_index").fetchone()[0]
             cats = {
                 db.CAT_NAME_MAP.get(r[0], str(r[0])): r[1]
                 for r in conn.execute("SELECT cat_id, COUNT(*) FROM vods GROUP BY cat_id").fetchall()
@@ -681,6 +708,7 @@ class TVBoxHandler(BaseHTTPRequestHandler):
             "page_size": PAGE_SIZE,
             "total_vods": tot,
             "total_routes": routes,
+            "title_index_count": tidx,
             "kids_count": kids,
             "categories": cats,
             "sources_configured": len(get_sources_snapshot()[0]),
@@ -693,10 +721,22 @@ class TVBoxHandler(BaseHTTPRequestHandler):
         wd = (q.get("wd", [""])[0] or "").strip()
         t_raw = (q.get("t", [""])[0] or "").strip()
         pg_raw = (q.get("pg", ["1"])[0] or "1").strip()
+        sort_mode = (q.get("sort", [""])[0] or "").strip().lower()
+        year_filter = (q.get("year", [""])[0] or "").strip().lower()
 
         t = int(t_raw) if t_raw.isdigit() else 0
         pg = max(1, int(pg_raw)) if pg_raw.isdigit() else 1
         base_url = self._public_base()
+
+        # 0. Instant Pinyin/Chinese autocomplete suggestions from 100k title_index
+        if ac == "suggest":
+            conn = db.connect_db()
+            try:
+                suggs = db.query_suggestions(conn, wd, limit=8) if wd else []
+            finally:
+                conn.close()
+            self._send_json({"code": 1, "list": suggs})
+            return
 
         # 1. Detail by single or comma-separated batch IDs
         if ids_raw:
@@ -799,15 +839,38 @@ class TVBoxHandler(BaseHTTPRequestHandler):
             33: ("cat_id = 3 AND sub_type IN ('韩剧','日剧')", "hot_score DESC, vod_time DESC, id DESC"),
             34: ("cat_id = 3 AND sub_type = '港台剧'", "hot_score DESC, vod_time DESC, id DESC"),
         }
+        SORT_SQL = {
+            "hot": "hot_score DESC, source_count DESC, vod_time DESC, id DESC",
+            "new": "CAST(substr(vod_year, 1, 4) AS INTEGER) DESC, vod_time DESC, hot_score DESC, id DESC",
+            "classic": (
+                "source_count DESC, "
+                "(CASE WHEN vod_remarks NOT LIKE '%TC%' AND vod_remarks NOT LIKE '%枪%' "
+                "AND vod_remarks NOT LIKE '%尝鲜%' THEN 1 ELSE 0 END) DESC, "
+                "hot_score DESC, id DESC"
+            ),
+        }
+
         conn = db.connect_db()
         try:
             offset = (pg - 1) * PAGE_SIZE
             if t in CHANNEL_QUERIES:
-                where_sql, order_sql = CHANNEL_QUERIES[t]
-                total = conn.execute(f"SELECT COUNT(*) FROM vods WHERE {where_sql}").fetchone()[0]
+                base_where, default_order = CHANNEL_QUERIES[t]
+                where_parts = [base_where]
+                params: List = []
+                if year_filter:
+                    if re.fullmatch(r"(19|20)\d{2}", year_filter):
+                        where_parts.append("vod_year LIKE ?")
+                        params.append(f"{year_filter}%")
+                    elif year_filter == "2020-2023":
+                        where_parts.append("CAST(substr(vod_year, 1, 4) AS INTEGER) BETWEEN 2020 AND 2023")
+                    elif year_filter == "classic":
+                        where_parts.append("CAST(substr(vod_year, 1, 4) AS INTEGER) BETWEEN 1950 AND 2019")
+                where_sql = " AND ".join(f"({w})" for w in where_parts)
+                order_sql = SORT_SQL.get(sort_mode, default_order)
+                total = conn.execute(f"SELECT COUNT(*) FROM vods WHERE {where_sql}", params).fetchone()[0]
                 rows = conn.execute(
                     f"SELECT * FROM vods WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
-                    (PAGE_SIZE, offset),
+                    (*params, PAGE_SIZE, offset),
                 ).fetchall()
                 override_tid = t
             else:

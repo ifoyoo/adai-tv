@@ -157,15 +157,54 @@
             android:visibility="gone" />
     </LinearLayout>
 
-    <!-- Contextual Sub-Category Filter Strip (Only shown for Movie / Drama / Anime) -->
-    <androidx.recyclerview.widget.RecyclerView
-        android:id="@+id/rvSubChannels"
+    <!-- Contextual Orthogonal Filter Bar (Left: Genre Sub-Tabs | Right: Sort & Year Cycle Pills) -->
+    <LinearLayout
+        android:id="@+id/filterBar"
         android:layout_width="match_parent"
         android:layout_height="34dp"
         android:layout_marginTop="4dp"
-        android:clipToPadding="false"
-        android:overScrollMode="never"
-        android:visibility="gone" />
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/rvSubChannels"
+            android:layout_width="0dp"
+            android:layout_height="32dp"
+            android:layout_weight="1"
+            android:clipToPadding="false"
+            android:overScrollMode="never" />
+
+        <TextView
+            android:id="@+id/btnSortFilter"
+            android:layout_width="wrap_content"
+            android:layout_height="28dp"
+            android:layout_marginLeft="8dp"
+            android:background="@drawable/bg_sub_pill"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:paddingLeft="11dp"
+            android:paddingRight="11dp"
+            android:text="⇅ 热门"
+            android:textColor="@color/text_pill_selector"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/btnYearFilter"
+            android:layout_width="wrap_content"
+            android:layout_height="28dp"
+            android:layout_marginLeft="6dp"
+            android:background="@drawable/bg_sub_pill"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:paddingLeft="11dp"
+            android:paddingRight="11dp"
+            android:text="全部年份"
+            android:textColor="@color/text_pill_selector"
+            android:textSize="12sp" />
+    </LinearLayout>
 
     <!-- Home Continue Watching Strip (Only shown on Home when history exists) -->
     <LinearLayout

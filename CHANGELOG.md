@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.5.0
+
+- Redesign category navigation into clean orthogonal filters: pure genres on the left (`全部` + subgenres) paired with compact **Sort (`热门 / 最新 / 经典`)** and **Year (`全部 / 2026 / 2025 / 2024 / 2020-23 / 经典老片`)** cycle pills on the right.
+- Add lightweight `title_index` Pinyin catalog (tens of thousands of titles), `ac=suggest` instant Chinese autocomplete strip in `SearchActivity`, automatic Pinyin-to-Chinese upstream search fallback, and curated classic movies/dramas/anime/documentary seeding (`server/classic_seeds.json`).
+
 ## v1.4.0
 
 - Rebuild TV Search with a built-in 6×6 A–Z / 0–9 Pinyin initials keypad, 260ms debounced live search (no slow system IME needed), instant clear-input feedback, and separated Recent History (with one-click clear) vs Hot Search rows.

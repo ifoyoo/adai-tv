@@ -207,6 +207,129 @@ def run_kids_harvest(pages_per_kw: int = 1) -> None:
     log(f"Kids harvest done in {time.monotonic() - t0:.1f}s")
 
 
+def run_classics_harvest() -> None:
+    """Harvest curated classic movies, dramas, anime, kids & documentaries across top sources."""
+    t0 = time.monotonic()
+    sources = db.load_sources()[:6]
+    seeds = db.load_classic_seeds()
+    session = db.make_http_session(pool_size=24)
+    log(f"Classics harvest starting: {len(seeds)} seeds x {len(sources)} sources")
+
+    def harvest_source(src: Dict) -> Tuple[str, int]:
+        conn = db.connect_db()
+        saved = 0
+        try:
+            for kw in seeds:
+                norm_kw = db.normalize_title(kw)
+                data, latency_ms = db.fetch_source_json(
+                    session, src["api"], {"ac": "detail", "wd": kw, "pg": 1}, timeout=(2.5, 6.0)
+                )
+                if not data or not isinstance(data.get("list"), list):
+                    continue
+                with conn:
+                    db.record_source_ok(conn, src["key"], latency_ms)
+                # Filter out unrelated items returned by sources that ignore wd
+                matched = []
+                for item in data["list"]:
+                    vn = str(item.get("vod_name") or "")
+                    if kw in vn or (norm_kw and norm_kw in db.normalize_title(vn)):
+                        matched.append(item)
+                if matched:
+                    ids = db.upsert_items(conn, src, matched[:8], force_kids=False, allow_unclassified=False)
+                    saved += len(ids)
+                time.sleep(0.03)
+        finally:
+            conn.close()
+        return src["key"], saved
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        for key, saved in ex.map(harvest_source, sources):
+            log(f"  classics [{key}] saved={saved}")
+
+    session.close()
+    run_reconcile()
+    log(f"Classics harvest done in {time.monotonic() - t0:.1f}s")
+
+
+def run_index_titles(max_pages_per_source: int = 1200) -> None:
+    """Fast metadata-only (ac=list) crawl to populate 50k-100k clean titles into title_index."""
+    t0 = time.monotonic()
+    sources = db.load_sources()
+    # Pick the 2 fastest broad sources (lowest avg latency or top priority)
+    conn = db.connect_db()
+    health = db.get_source_health_map(conn)
+    db.sync_vods_to_title_index(conn)
+    conn.close()
+
+    ranked_sources = sorted(
+        sources,
+        key=lambda s: (health.get(s["key"], {}).get("avg_latency_ms", 999), s["priority"]),
+    )[:2]
+    session = db.make_http_session(pool_size=24)
+    log(f"Title index sweep starting: {[s['key'] for s in ranked_sources]}, max_pages={max_pages_per_source}")
+
+    def sweep_source(src: Dict) -> Tuple[str, int, int]:
+        pages_ok = 0
+        total_indexed = 0
+        batch: List[Tuple[str, str, int]] = []
+        conn_w = db.connect_db()
+
+        def fetch_one(pg: int):
+            data, _ = db.fetch_source_json(
+                session, src["api"], {"ac": "list", "pg": pg}, timeout=(2.5, 6.0)
+            )
+            return pg, data
+
+        try:
+            # First page to check actual pagecount
+            _, d1 = fetch_one(1)
+            if not d1 or not isinstance(d1.get("list"), list):
+                return src["key"], 0, 0
+            try:
+                pc = int(d1.get("pagecount") or max_pages_per_source)
+            except Exception:
+                pc = max_pages_per_source
+            limit_pg = min(pc, max_pages_per_source)
+            for item in d1["list"]:
+                batch.append((str(item.get("vod_name") or ""), str(item.get("type_name") or ""), 1))
+            pages_ok += 1
+
+            # Concurrent chunked fetch to stay polite yet finish ~1200 pages in ~40s
+            chunk = 40
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                for start_pg in range(2, limit_pg + 1, chunk):
+                    end_pg = min(limit_pg, start_pg + chunk - 1)
+                    for _, d in ex.map(fetch_one, range(start_pg, end_pg + 1)):
+                        if not d or not isinstance(d.get("list"), list):
+                            continue
+                        pages_ok += 1
+                        for item in d["list"]:
+                            batch.append((str(item.get("vod_name") or ""), str(item.get("type_name") or ""), 1))
+                    if len(batch) >= 800:
+                        total_indexed += db.upsert_title_index(conn_w, batch)
+                        batch.clear()
+                    if pages_ok % 400 < chunk:
+                        log(f"  index [{src['key']}] progress={pages_ok}/{limit_pg} indexed={total_indexed}")
+            if batch:
+                total_indexed += db.upsert_title_index(conn_w, batch)
+        finally:
+            conn_w.close()
+        return src["key"], pages_ok, total_indexed
+
+    for src in ranked_sources:
+        k, pgs, n = sweep_source(src)
+        log(f"  index [{k}] finished pages={pgs} indexed={n}")
+
+    conn = db.connect_db()
+    try:
+        db.sync_vods_to_title_index(conn)
+        tot = conn.execute("SELECT COUNT(*) FROM title_index").fetchone()[0]
+    finally:
+        conn.close()
+    session.close()
+    log(f"Title index sweep done in {time.monotonic() - t0:.1f}s, title_index total={tot}")
+
+
 def run_init(general_pages: int = 12) -> None:
     t0 = time.monotonic()
     sources = db.load_sources()
@@ -312,9 +435,10 @@ def print_stats() -> None:
         tot = conn.execute("SELECT COUNT(*) FROM vods").fetchone()[0]
         src_tot = conn.execute("SELECT COUNT(*) FROM vod_sources").fetchone()[0]
         kids = conn.execute("SELECT COUNT(*) FROM vods WHERE is_kids = 1").fetchone()[0]
+        tidx = conn.execute("SELECT COUNT(*) FROM title_index").fetchone()[0]
         cats = conn.execute("SELECT cat_id, COUNT(*) FROM vods GROUP BY cat_id ORDER BY cat_id").fetchall()
         cat_str = ", ".join(f"{db.CAT_NAME_MAP.get(r[0], r[0])}={r[1]}" for r in cats)
-        log(f"DB Stats: total_vods={tot}, total_routes={src_tot}, kids(t=1)={kids} | {cat_str}")
+        log(f"DB Stats: total_vods={tot}, total_routes={src_tot}, title_index={tidx}, kids(t=1)={kids} | {cat_str}")
     finally:
         conn.close()
 
@@ -325,6 +449,9 @@ def main() -> None:
     parser.add_argument("--rebuild", action="store_true", help="Wipe & rebuild DB from scratch with latest rules")
     parser.add_argument("--incremental", action="store_true", help="Incremental recent updates sync")
     parser.add_argument("--kids", action="store_true", help="Harvest kids cartoons into t=1")
+    parser.add_argument("--classics", action="store_true", help="Harvest curated classic titles across all categories")
+    parser.add_argument("--index-titles", action="store_true", help="Sweep ac=list metadata into lightweight title_index")
+    parser.add_argument("--index-pages", type=int, default=1200, help="Max ac=list pages per source for --index-titles")
     parser.add_argument("--reconcile", action="store_true", help="Run majority-consensus DB reconciler only")
     parser.add_argument("--prune-cache", action="store_true", help="Prune image cache directory")
     parser.add_argument("--stats", action="store_true", help="Print DB stats")
@@ -341,7 +468,10 @@ def main() -> None:
 
     db.init_db()
 
-    if args.stats and not (args.init or args.rebuild or args.incremental or args.kids or args.reconcile or args.prune_cache):
+    if args.stats and not (
+        args.init or args.rebuild or args.incremental or args.kids
+        or args.classics or args.index_titles or args.reconcile or args.prune_cache
+    ):
         print_stats()
         return
 
@@ -360,6 +490,12 @@ def main() -> None:
             print_stats()
         if args.kids and not (args.init or args.rebuild):
             run_kids_harvest()
+            print_stats()
+        if args.classics:
+            run_classics_harvest()
+            print_stats()
+        if args.index_titles:
+            run_index_titles(max_pages_per_source=args.index_pages)
             print_stats()
         if args.reconcile:
             run_reconcile()

@@ -35,13 +35,15 @@ class SearchActivity : AppCompatActivity() {
     companion object {
         private const val MAX_WINDOW_PAGES = 10
         private const val PREFETCH_THRESHOLD = 8
-        private const val DEBOUNCE_MS = 260L
+        private const val SUGGEST_DEBOUNCE_MS = 90L
+        private const val DEBOUNCE_MS = 320L
         private const val DEFAULT_HINT =
-            "点左侧拼音首字母即可秒搜\n例如：NZ（哪吒）、LLDQ（流浪地球）、WWD（汪汪队）"
+            "点左侧拼音首字母即可秒搜（支持联想经典老片）\n例如：GLGS（灌篮高手）、DQMD（地球脉动）、NZ（哪吒）"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val handler = Handler(Looper.getMainLooper())
+    private var suggestJob: Job? = null
     private var searchJob: Job? = null
     private var loadMoreJob: Job? = null
     private var suppressWatcher: Boolean = false
@@ -51,6 +53,8 @@ class SearchActivity : AppCompatActivity() {
     private lateinit var historySection: View
     private lateinit var rvHistory: RecyclerView
     private lateinit var rvHot: RecyclerView
+    private lateinit var suggestSection: View
+    private lateinit var rvSuggest: RecyclerView
     private lateinit var tvSummary: TextView
     private lateinit var rvResults: RecyclerView
     private lateinit var progress: ProgressBar
@@ -62,6 +66,7 @@ class SearchActivity : AppCompatActivity() {
 
     private lateinit var historyAdapter: ChipAdapter
     private lateinit var hotAdapter: ChipAdapter
+    private lateinit var suggestAdapter: ChipAdapter
     private lateinit var resultAdapter: VodGridAdapter
 
     private var currentKeyword: String = ""
@@ -77,9 +82,18 @@ class SearchActivity : AppCompatActivity() {
     )
 
     private val hotKeywords = listOf(
-        "哪吒", "流浪地球", "汪汪队", "熊出没", "小猪佩奇",
-        "奥特曼", "庆余年", "周星驰", "猫和老鼠", "哆啦A梦"
+        "灌篮高手", "地球脉动", "哪吒", "流浪地球", "庆余年",
+        "汪汪队", "熊出没", "小猪佩奇", "奥特曼", "甄嬛传"
     )
+
+    private val debouncedSuggest = Runnable {
+        val kw = etSearch.text.toString().trim()
+        if (kw.isEmpty()) {
+            suggestSection.visibility = View.GONE
+        } else {
+            loadSuggestions(kw)
+        }
+    }
 
     private val debouncedSearch = Runnable {
         val kw = etSearch.text.toString().trim()
@@ -99,6 +113,8 @@ class SearchActivity : AppCompatActivity() {
         historySection = findViewById(R.id.historySection)
         rvHistory = findViewById(R.id.rvHistoryChips)
         rvHot = findViewById(R.id.rvHotChips)
+        suggestSection = findViewById(R.id.suggestSection)
+        rvSuggest = findViewById(R.id.rvSuggestChips)
         tvSummary = findViewById(R.id.tvSearchSummary)
         rvResults = findViewById(R.id.rvSearchResults)
         progress = findViewById(R.id.searchProgress)
@@ -116,6 +132,7 @@ class SearchActivity : AppCompatActivity() {
             }
         }
         findViewById<View>(R.id.btnKeyClear).setOnClickListener {
+            handler.removeCallbacks(debouncedSuggest)
             handler.removeCallbacks(debouncedSearch)
             setInputText("")
             resetSearchResults()
@@ -211,6 +228,17 @@ class SearchActivity : AppCompatActivity() {
         rvHot.adapter = hotAdapter
         hotAdapter.submit(hotKeywords)
 
+        suggestAdapter = ChipAdapter { _, title ->
+            handler.removeCallbacks(debouncedSuggest)
+            handler.removeCallbacks(debouncedSearch)
+            setInputText(title)
+            suggestSection.visibility = View.GONE
+            runSearch(title, 1, recordHistory = true, focusResults = true)
+        }
+        rvSuggest.layoutManager = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
+        rvSuggest.itemAnimator = null
+        rvSuggest.adapter = suggestAdapter
+
         resultAdapter = VodGridAdapter(
             onItemFocused = { pos, _ -> maybeLoadNextPage(pos) },
             onClick = { card ->
@@ -268,16 +296,35 @@ class SearchActivity : AppCompatActivity() {
     }
 
     private fun scheduleLiveSearch() {
+        handler.removeCallbacks(debouncedSuggest)
         handler.removeCallbacks(debouncedSearch)
         val kw = etSearch.text.toString().trim()
         if (kw.isEmpty()) {
             resetSearchResults()
             return
         }
+        handler.postDelayed(debouncedSuggest, SUGGEST_DEBOUNCE_MS)
         handler.postDelayed(debouncedSearch, DEBOUNCE_MS)
     }
 
+    private fun loadSuggestions(kw: String) {
+        val site = AdaiApp.instance.activeSite() ?: return
+        suggestJob?.cancel()
+        suggestJob = scope.launch {
+            val list = TvBoxApi.fetchSuggestions(site, kw)
+            if (etSearch.text.toString().trim() != kw) return@launch
+            if (list.isEmpty()) {
+                suggestSection.visibility = View.GONE
+            } else {
+                suggestAdapter.submit(list)
+                rvSuggest.scrollToPosition(0)
+                suggestSection.visibility = View.VISIBLE
+            }
+        }
+    }
+
     private fun resetSearchResults() {
+        suggestJob?.cancel()
         searchJob?.cancel()
         loadMoreJob?.cancel()
         currentKeyword = ""
@@ -289,6 +336,7 @@ class SearchActivity : AppCompatActivity() {
         loadMoreFailed = false
         progress.visibility = View.GONE
         resultAdapter.submit(emptyList())
+        suggestSection.visibility = View.GONE
         tvSummary.visibility = View.GONE
         pagerBar.visibility = View.GONE
         tvEmpty.text = DEFAULT_HINT
