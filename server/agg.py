@@ -347,10 +347,91 @@ def assemble_vods(
     return items
 
 
-# ---------------- Live Search + SQLite Write-Through ----------------
+# ---------------- Live Search + Pinyin Index + SQLite Write-Through ----------------
+
+_RE_ASCII_SEARCH = re.compile(r"^[a-z0-9\s\-_:：.'\"&+]+$")
+
+
+def _local_search_ids(conn, wd: str, wd_alnum: str, is_ascii: bool) -> List[int]:
+    """Millisecond multi-signal SQLite search supporting Pinyin initials, full Pinyin, title, and cast."""
+    if is_ascii and wd_alnum:
+        pfx = f"{wd_alnum}%"
+        if len(wd_alnum) == 1:
+            rows = conn.execute(
+                """
+                SELECT id FROM vods
+                WHERE pinyin_abbr LIKE ? OR pinyin_full LIKE ? OR norm_title LIKE ?
+                ORDER BY (pinyin_abbr = ?) DESC,
+                         (pinyin_abbr LIKE ?) DESC,
+                         (norm_title LIKE ?) DESC,
+                         (pinyin_full LIKE ?) DESC,
+                         source_count DESC, hot_score DESC, vod_time DESC
+                LIMIT 120
+                """,
+                (pfx, pfx, pfx, wd_alnum, pfx, pfx, pfx),
+            ).fetchall()
+        else:
+            any_q = f"%{wd_alnum}%"
+            raw_any = f"%{wd}%"
+            rows = conn.execute(
+                """
+                SELECT id FROM vods
+                WHERE pinyin_abbr LIKE ? OR pinyin_full LIKE ?
+                   OR norm_title LIKE ? OR vod_name LIKE ?
+                ORDER BY (pinyin_abbr = ?) DESC,
+                         (pinyin_abbr LIKE ?) DESC,
+                         (pinyin_full LIKE ?) DESC,
+                         (norm_title LIKE ?) DESC,
+                         (pinyin_abbr LIKE ?) DESC,
+                         (pinyin_full LIKE ?) DESC,
+                         source_count DESC, hot_score DESC, vod_time DESC
+                LIMIT 160
+                """,
+                (
+                    any_q, any_q, any_q, raw_any,
+                    wd_alnum, pfx, pfx, pfx, any_q, any_q,
+                ),
+            ).fetchall()
+        return [r["id"] for r in rows]
+
+    like_any = f"%{wd}%"
+    like_prefix = f"{wd}%"
+    norm_wd = db.normalize_title(wd)
+    norm_any = f"%{norm_wd}%" if norm_wd else like_any
+    if len(wd) >= 2:
+        rows = conn.execute(
+            """
+            SELECT id FROM vods
+            WHERE vod_name LIKE ? OR norm_title LIKE ?
+               OR vod_actor LIKE ? OR vod_director LIKE ?
+            ORDER BY (vod_name = ?) DESC,
+                     (vod_name LIKE ?) DESC,
+                     (vod_name LIKE ?) DESC,
+                     source_count DESC, hot_score DESC, vod_time DESC
+            LIMIT 160
+            """,
+            (like_any, norm_any, like_any, like_any, wd, like_prefix, like_any),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT id FROM vods
+            WHERE vod_name LIKE ? OR norm_title LIKE ?
+            ORDER BY (vod_name = ?) DESC,
+                     (vod_name LIKE ?) DESC,
+                     source_count DESC, hot_score DESC, vod_time DESC
+            LIMIT 120
+            """,
+            (like_any, norm_any, wd, like_prefix),
+        ).fetchall()
+    return [r["id"] for r in rows]
+
 
 def perform_search(wd: str, pg: int, base_url: str) -> Dict:
-    key = wd.strip().lower()
+    wd = wd.strip()
+    key = wd.lower()
+    wd_alnum = re.sub(r"[^a-z0-9]+", "", key)
+    is_ascii = bool(wd_alnum) and bool(_RE_ASCII_SEARCH.match(key))
     now_mono = time.monotonic()
 
     cached_ids: Optional[List[int]] = None
@@ -362,78 +443,80 @@ def perform_search(wd: str, pg: int, base_url: str) -> Dict:
     conn = db.connect_db()
     try:
         if cached_ids is None:
-            # 1. Local SQLite hits immediately
-            like_any = f"%{wd}%"
-            like_prefix = f"{wd}%"
-            local_rows = conn.execute(
-                """
-                SELECT id FROM vods
-                WHERE vod_name LIKE ?
-                ORDER BY (vod_name = ?) DESC, (vod_name LIKE ?) DESC,
-                         source_count DESC, vod_time DESC
-                LIMIT 80
-                """,
-                (like_any, wd, like_prefix),
-            ).fetchall()
-            local_ids = [r["id"] for r in local_rows]
+            # 1. Local SQLite hits immediately (Pinyin initials + full Pinyin + Chinese title + cast)
+            local_ids = _local_search_ids(conn, wd, wd_alnum, is_ascii)
 
-            # 2. Fan out to healthy upstream sources with strict global deadline
-            health = db.get_source_health_map(conn)
-            now_ts = int(time.time())
-            cur_sources, _, _ = get_sources_snapshot()
-            active = [s for s in cur_sources if health.get(s["key"], {}).get("cooldown_until", 0) <= now_ts]
-            if not active:
-                active = cur_sources
-
-            def query_one(src: Dict):
-                data, latency_ms = db.fetch_source_json(
-                    HTTP_SESSION, src["api"], {"ac": "detail", "wd": wd, "pg": 1}, timeout=(1.5, 3.0)
-                )
-                return src, data, latency_ms
-
-            futs = [SEARCH_POOL.submit(query_one, s) for s in active]
-            done, _ = concurrent.futures.wait(futs, timeout=SEARCH_DEADLINE_SEC)
+            # 2. Only fan out to upstream CMS when local DB has sparse hits on non-abbreviation queries.
+            #    Chinese CMS sites do not understand Pinyin initials (e.g. 'nz', 'lldq'), so skipping
+            #    upstream fan-out makes TV keypad search return in ~5-15ms instead of waiting 3.5s.
+            need_remote = (
+                len(local_ids) < 12
+                and not (is_ascii and len(wd_alnum) <= 6)
+                and len(wd) >= 2
+            )
 
             remote_ids: List[int] = []
-            for f in done:
-                try:
-                    src, data, latency_ms = f.result()
-                except Exception:
-                    continue
-                if not data or not isinstance(data.get("list"), list):
-                    with conn:
-                        db.record_source_fail(conn, src["key"])
-                    continue
-                with conn:
-                    db.record_source_ok(conn, src["key"], latency_ms)
-                if data["list"]:
-                    upserted = db.upsert_items(conn, src, data["list"], force_kids=False, allow_unclassified=True)
-                    remote_ids.extend(upserted)
+            if need_remote:
+                health = db.get_source_health_map(conn)
+                now_ts = int(time.time())
+                cur_sources, _, _ = get_sources_snapshot()
+                active = [s for s in cur_sources if health.get(s["key"], {}).get("cooldown_until", 0) <= now_ts]
+                if not active:
+                    active = cur_sources
 
-            # 3. Merge & rank all candidate IDs from SQLite so exact matches & multi-source hits rank first
-            all_ids = list(dict.fromkeys(local_ids + remote_ids))
-            if all_ids:
+                def query_one(src: Dict):
+                    data, latency_ms = db.fetch_source_json(
+                        HTTP_SESSION, src["api"], {"ac": "detail", "wd": wd, "pg": 1}, timeout=(1.5, 3.0)
+                    )
+                    return src, data, latency_ms
+
+                futs = [SEARCH_POOL.submit(query_one, s) for s in active]
+                done, _ = concurrent.futures.wait(futs, timeout=SEARCH_DEADLINE_SEC)
+
+                for f in done:
+                    try:
+                        src, data, latency_ms = f.result()
+                    except Exception:
+                        continue
+                    if not data or not isinstance(data.get("list"), list):
+                        with conn:
+                            db.record_source_fail(conn, src["key"])
+                        continue
+                    with conn:
+                        db.record_source_ok(conn, src["key"], latency_ms)
+                    if data["list"]:
+                        upserted = db.upsert_items(conn, src, data["list"], force_kids=False, allow_unclassified=True)
+                        remote_ids.extend(upserted)
+
+            # 3. Merge & rank candidate IDs (filter out unrelated rows returned by broken upstream CMS search)
+            if remote_ids:
+                all_ids = list(dict.fromkeys(local_ids + remote_ids))
                 ph = ",".join("?" for _ in all_ids)
+                like_prefix = f"{wd}%"
+                like_any = f"%{wd}%"
+                norm_wd = db.normalize_title(wd)
+                norm_any = f"%{norm_wd}%" if norm_wd else like_any
                 ranked = conn.execute(
                     f"""
                     SELECT id FROM vods
                     WHERE id IN ({ph})
+                      AND (vod_name LIKE ? OR norm_title LIKE ? OR vod_actor LIKE ? OR vod_director LIKE ?)
                     ORDER BY (vod_name = ?) DESC,
                              (vod_name LIKE ?) DESC,
                              (vod_name LIKE ?) DESC,
                              source_count DESC,
+                             hot_score DESC,
                              vod_time DESC,
                              id DESC
                     """,
-                    (*all_ids, wd, like_prefix, like_any),
+                    (*all_ids, like_any, norm_any, like_any, like_any, wd, like_prefix, like_any),
                 ).fetchall()
                 cached_ids = [r["id"] for r in ranked]
             else:
-                cached_ids = []
+                cached_ids = local_ids
 
             with _SEARCH_CACHE_LOCK:
                 if len(_SEARCH_CACHE) > 300:
-                    # Drop oldest half
                     oldest = sorted(_SEARCH_CACHE.items(), key=lambda kv: kv[1][0])[:150]
                     for k, _ in oldest:
                         _SEARCH_CACHE.pop(k, None)

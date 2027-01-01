@@ -17,6 +17,38 @@ import requests
 import urllib3
 from requests.adapters import HTTPAdapter
 
+try:
+    from pypinyin import Style as _PyStyle, lazy_pinyin as _lazy_pinyin, load_phrases_dict as _load_phrases_dict
+    _load_phrases_dict({
+        "长津湖": [["chang"], ["jin"], ["hu"]],
+        "长安": [["chang"], ["an"]],
+        "长城": [["chang"], ["cheng"]],
+        "长春": [["chang"], ["chun"]],
+        "长相思": [["chang"], ["xiang"], ["si"]],
+        "长风": [["chang"], ["feng"]],
+        "长歌": [["chang"], ["ge"]],
+        "长空": [["chang"], ["kong"]],
+        "长月": [["chang"], ["yue"]],
+        "长夜": [["chang"], ["ye"]],
+        "长生": [["chang"], ["sheng"]],
+        "藏海传": [["zang"], ["hai"], ["zhuan"]],
+        "甄嬛传": [["zhen"], ["huan"], ["zhuan"]],
+        "如懿传": [["ru"], ["yi"], ["zhuan"]],
+        "芈月传": [["mi"], ["yue"], ["zhuan"]],
+        "楚乔传": [["chu"], ["qiao"], ["zhuan"]],
+        "武林外传": [["wu"], ["lin"], ["wai"], ["zhuan"]],
+        "白蛇传": [["bai"], ["she"], ["zhuan"]],
+        "斗罗": [["dou"], ["luo"]],
+        "斗破": [["dou"], ["po"]],
+        "重案": [["zhong"], ["an"]],
+        "行尸": [["xing"], ["shi"]],
+        "阿凡达": [["a"], ["fan"], ["da"]],
+        "王朝": [["wang"], ["chao"]],
+    })
+    _HAS_PYPINYIN = True
+except Exception:
+    _HAS_PYPINYIN = False
+
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # Force IPv4 globally (VPS blocks outbound IPv6 to Cloudflare ranges)
@@ -136,6 +168,7 @@ _RE_SUFFIX_NOISE = re.compile(
 )
 _RE_TRAILING_YEAR = re.compile(r"[\s\-_]*(?:19|20)\d{2}$")
 _RE_PUNCT = re.compile(r"[\s·•:：\-—_~～!！?？,，.。'\"“”‘’()（）\[\]【】《》/\\|]+")
+_RE_ALNUM_ONLY = re.compile(r"[^a-z0-9]+")
 _RE_DIRECT_MEDIA = re.compile(r"\.(?:m3u8|mp4|flv|mkv|ts)(?:\?|$|#)", re.IGNORECASE)
 _RE_BAD_ROUTE = re.compile(r"(?:yun|iframe|share|web|html|player)$", re.IGNORECASE)
 _RE_SERIES_REMARKS = re.compile(r"(?:第\s*\d+\s*集|全\s*\d+\s*集|更新至?\s*\d+\s*集|更新第\s*\d+\s*集|全剧集)")
@@ -258,6 +291,8 @@ def init_db() -> None:
                 max_ep       INTEGER DEFAULT 1,
                 rank_score   REAL DEFAULT 0,
                 hot_score    REAL DEFAULT 0,
+                pinyin_abbr  TEXT DEFAULT '',
+                pinyin_full  TEXT DEFAULT '',
                 updated_at   INTEGER NOT NULL
             );
 
@@ -306,8 +341,14 @@ def init_db() -> None:
             conn.execute("ALTER TABLE vods ADD COLUMN max_ep INTEGER DEFAULT 1")
         if "hot_score" not in cols:
             conn.execute("ALTER TABLE vods ADD COLUMN hot_score REAL DEFAULT 0")
+        if "pinyin_abbr" not in cols:
+            conn.execute("ALTER TABLE vods ADD COLUMN pinyin_abbr TEXT DEFAULT ''")
+        if "pinyin_full" not in cols:
+            conn.execute("ALTER TABLE vods ADD COLUMN pinyin_full TEXT DEFAULT ''")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_cat_hot ON vods(cat_id, hot_score DESC, vod_time DESC, id DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_cat_sub ON vods(cat_id, sub_type, hot_score DESC, id DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_py_abbr ON vods(pinyin_abbr)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_py_full ON vods(pinyin_full)")
         conn.commit()
     finally:
         conn.close()
@@ -327,6 +368,39 @@ def normalize_title(name: str) -> str:
     s = _RE_SUFFIX_NOISE.sub("", s).strip()
     s = _RE_PUNCT.sub("", s).lower()
     return s
+
+
+def compute_pinyin(name: str) -> Tuple[str, str]:
+    """Return (pinyin_initials, pinyin_full) as pure lowercase alphanumeric strings for fast TV search."""
+    s = unicodedata.normalize("NFKC", str(name or "")).strip()
+    s = _RE_BRACKET_NOISE.sub("", s).strip()
+    s = _RE_PUNCT.sub("", s)
+    if not s:
+        return "", ""
+    if _HAS_PYPINYIN:
+        abbr_raw = "".join(_lazy_pinyin(s, style=_PyStyle.FIRST_LETTER)).lower()
+        full_raw = "".join(_lazy_pinyin(s, style=_PyStyle.NORMAL)).lower()
+    else:
+        abbr_raw = s.lower()
+        full_raw = s.lower()
+    abbr = _RE_ALNUM_ONLY.sub("", abbr_raw)[:64]
+    full = _RE_ALNUM_ONLY.sub("", full_raw)[:160]
+    return abbr, full
+
+
+def backfill_pinyin(conn: sqlite3.Connection, force: bool = False) -> int:
+    """Populate pinyin_abbr / pinyin_full for existing rows."""
+    sql = "SELECT id, vod_name FROM vods" if force else "SELECT id, vod_name FROM vods WHERE pinyin_abbr = '' OR pinyin_abbr IS NULL"
+    rows = conn.execute(sql).fetchall()
+    if not rows:
+        return 0
+    updates = []
+    for r in rows:
+        abbr, full = compute_pinyin(r["vod_name"])
+        updates.append((abbr, full, r["id"]))
+    with conn:
+        conn.executemany("UPDATE vods SET pinyin_abbr = ?, pinyin_full = ? WHERE id = ?", updates)
+    return len(updates)
 
 
 def clean_text(val: Optional[str], max_len: int = 500) -> str:
@@ -879,11 +953,12 @@ def upsert_items(
         vod_content = clean_text(x.get("vod_content") or x.get("vod_blurb"), 500)
         vod_time = clean_text(x.get("vod_time"), 32)
         remote_id = str(x.get("vod_id", ""))
+        py_abbr, py_full = compute_pinyin(vod_name)
 
         prepared.append((
             mkey, norm, cat_id, sub_type, is_kids, vod_name, vod_pic, vod_remarks,
             vod_year, vod_area, vod_actor, vod_director, vod_content,
-            vod_time, remote_id, raw_tn, play_from, play_url, ep_cnt,
+            vod_time, py_abbr, py_full, remote_id, raw_tn, play_from, play_url, ep_cnt,
         ))
 
     if not prepared:
@@ -897,7 +972,7 @@ def upsert_items(
             (
                 mkey, norm, cat_id, sub_type, is_kids, vod_name, vod_pic, vod_remarks,
                 vod_year, vod_area, vod_actor, vod_director, vod_content,
-                vod_time, remote_id, raw_tn, play_from, play_url, ep_cnt,
+                vod_time, py_abbr, py_full, remote_id, raw_tn, play_from, play_url, ep_cnt,
             ) = row
 
             init_rank = compute_rank_score(vod_time, 1, vod_remarks, vod_name, vod_pic, cat_id)
@@ -906,13 +981,15 @@ def upsert_items(
                 INSERT INTO vods (
                     merge_key, norm_title, cat_id, sub_type, is_kids, vod_name, vod_pic, vod_remarks,
                     vod_year, vod_area, vod_actor, vod_director, vod_content,
-                    vod_time, source_count, rank_score, updated_at
+                    vod_time, source_count, rank_score, pinyin_abbr, pinyin_full, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
                 ON CONFLICT(merge_key) DO UPDATE SET
                     is_kids      = CASE WHEN cat_id = 2 THEN 0 ELSE MAX(is_kids, excluded.is_kids) END,
                     sub_type     = CASE WHEN sub_type = '' AND excluded.sub_type != '' THEN excluded.sub_type ELSE sub_type END,
                     vod_name     = CASE WHEN length(excluded.vod_name) < length(vod_name) AND length(excluded.vod_name) >= 2 THEN excluded.vod_name ELSE vod_name END,
+                    pinyin_abbr  = CASE WHEN pinyin_abbr = '' OR (length(excluded.vod_name) < length(vod_name) AND length(excluded.vod_name) >= 2) THEN excluded.pinyin_abbr ELSE pinyin_abbr END,
+                    pinyin_full  = CASE WHEN pinyin_full = '' OR (length(excluded.vod_name) < length(vod_name) AND length(excluded.vod_name) >= 2) THEN excluded.pinyin_full ELSE pinyin_full END,
                     vod_pic      = CASE WHEN vod_pic = '' AND excluded.vod_pic != '' THEN excluded.vod_pic ELSE vod_pic END,
                     vod_remarks  = CASE WHEN excluded.vod_time >= vod_time AND excluded.vod_remarks != '' THEN excluded.vod_remarks ELSE vod_remarks END,
                     vod_year     = CASE WHEN vod_year = '' AND excluded.vod_year != '' THEN excluded.vod_year ELSE vod_year END,
@@ -926,7 +1003,7 @@ def upsert_items(
                 (
                     mkey, norm, cat_id, sub_type, is_kids, vod_name, vod_pic, vod_remarks,
                     vod_year, vod_area, vod_actor, vod_director, vod_content,
-                    vod_time, init_rank, now,
+                    vod_time, init_rank, py_abbr, py_full, now,
                 ),
             )
             vod_id = conn.execute("SELECT id FROM vods WHERE merge_key = ?", (mkey,)).fetchone()["id"]
@@ -1079,4 +1156,5 @@ def reconcile_db(conn: sqlite3.Connection) -> Tuple[int, int]:
             )
             recomputed += 1
 
+    backfill_pinyin(conn, force=False)
     return merged, recomputed

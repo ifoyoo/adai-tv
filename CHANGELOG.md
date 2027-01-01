@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.4.0
+
+- Rebuild TV Search with a built-in 6×6 A–Z / 0–9 Pinyin initials keypad, 260ms debounced live search (no slow system IME needed), instant clear-input feedback, and separated Recent History (with one-click clear) vs Hot Search rows.
+- Add `pinyin_abbr` / `pinyin_full` indexed columns in the companion SQLite aggregator (`server/db.py` & `server/agg.py`) with multi-signal relevance ranking (initials exact/prefix → full Pinyin → title → cast) and fast-path bypass of slow upstream fan-out for millisecond TV search.
+
 ## v1.3.0
 
 - Upgrade category and search browsing to **controlled waterfall scrolling**: automatic background prefetch 2 rows ahead with incremental `notifyItemRangeInserted` (zero D-pad focus jump), capped at 10-page (~240-item) memory-safe windows with one-click continue / back-to-top actions.

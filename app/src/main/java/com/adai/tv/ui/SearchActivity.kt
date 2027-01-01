@@ -2,12 +2,19 @@ package com.adai.tv.ui
 
 import android.content.Intent
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.KeyEvent
+import android.view.LayoutInflater
 import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -27,15 +34,24 @@ class SearchActivity : AppCompatActivity() {
 
     companion object {
         private const val MAX_WINDOW_PAGES = 10
-        private const val PREFETCH_THRESHOLD = 12
+        private const val PREFETCH_THRESHOLD = 8
+        private const val DEBOUNCE_MS = 260L
+        private const val DEFAULT_HINT =
+            "点左侧拼音首字母即可秒搜\n例如：NZ（哪吒）、LLDQ（流浪地球）、WWD（汪汪队）"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val handler = Handler(Looper.getMainLooper())
     private var searchJob: Job? = null
     private var loadMoreJob: Job? = null
+    private var suppressWatcher: Boolean = false
 
     private lateinit var etSearch: EditText
-    private lateinit var rvQuick: RecyclerView
+    private lateinit var rvKeypad: RecyclerView
+    private lateinit var historySection: View
+    private lateinit var rvHistory: RecyclerView
+    private lateinit var rvHot: RecyclerView
+    private lateinit var tvSummary: TextView
     private lateinit var rvResults: RecyclerView
     private lateinit var progress: ProgressBar
     private lateinit var tvEmpty: TextView
@@ -44,7 +60,8 @@ class SearchActivity : AppCompatActivity() {
     private lateinit var btnNext: TextView
     private lateinit var tvPage: TextView
 
-    private lateinit var quickAdapter: ChipAdapter
+    private lateinit var historyAdapter: ChipAdapter
+    private lateinit var hotAdapter: ChipAdapter
     private lateinit var resultAdapter: VodGridAdapter
 
     private var currentKeyword: String = ""
@@ -55,17 +72,34 @@ class SearchActivity : AppCompatActivity() {
     private var isLoadingMore: Boolean = false
     private var loadMoreFailed: Boolean = false
 
+    private val keypadChars = (
+        ('A'..'Z').map { it.toString() } + ('0'..'9').map { it.toString() }
+    )
+
     private val hotKeywords = listOf(
         "哪吒", "流浪地球", "汪汪队", "熊出没", "小猪佩奇",
-        "奥特曼", "复仇者联盟", "蜘蛛侠", "哆啦A梦", "猫和老鼠"
+        "奥特曼", "庆余年", "周星驰", "猫和老鼠", "哆啦A梦"
     )
+
+    private val debouncedSearch = Runnable {
+        val kw = etSearch.text.toString().trim()
+        if (kw.isEmpty()) {
+            resetSearchResults()
+        } else if (kw != currentKeyword) {
+            runSearch(kw, 1, recordHistory = false, focusResults = false)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_search)
 
         etSearch = findViewById(R.id.etSearch)
-        rvQuick = findViewById(R.id.rvQuickKeywords)
+        rvKeypad = findViewById(R.id.rvKeypad)
+        historySection = findViewById(R.id.historySection)
+        rvHistory = findViewById(R.id.rvHistoryChips)
+        rvHot = findViewById(R.id.rvHotChips)
+        tvSummary = findViewById(R.id.tvSearchSummary)
         rvResults = findViewById(R.id.rvSearchResults)
         progress = findViewById(R.id.searchProgress)
         tvEmpty = findViewById(R.id.tvSearchEmpty)
@@ -74,15 +108,41 @@ class SearchActivity : AppCompatActivity() {
         btnNext = findViewById(R.id.btnSearchNext)
         tvPage = findViewById(R.id.tvSearchPage)
 
-        findViewById<View>(R.id.btnDoSearch).setOnClickListener { runSearch(etSearch.text.toString(), 1) }
+        findViewById<View>(R.id.btnKeyBackspace).setOnClickListener {
+            val cur = etSearch.text.toString()
+            if (cur.isNotEmpty()) {
+                setInputText(cur.dropLast(1))
+                scheduleLiveSearch()
+            }
+        }
+        findViewById<View>(R.id.btnKeyClear).setOnClickListener {
+            handler.removeCallbacks(debouncedSearch)
+            setInputText("")
+            resetSearchResults()
+            Toast.makeText(this, "已清空搜索框", Toast.LENGTH_SHORT).show()
+        }
+        findViewById<View>(R.id.btnDoSearch).setOnClickListener {
+            handler.removeCallbacks(debouncedSearch)
+            val kw = etSearch.text.toString().trim()
+            if (kw.isEmpty()) {
+                Toast.makeText(this, "请先输入拼音首字母或片名", Toast.LENGTH_SHORT).show()
+            } else {
+                runSearch(kw, 1, recordHistory = true, focusResults = true)
+            }
+        }
         findViewById<View>(R.id.btnSearchBack).setOnClickListener { finish() }
         findViewById<View>(R.id.btnSearchClear).setOnClickListener {
             AdaiApp.instance.store.clearSearchHistory()
-            refreshQuickChips()
+            refreshHistoryStrip()
+            Toast.makeText(this, "已清空搜索历史", Toast.LENGTH_SHORT).show()
+            rvKeypad.post {
+                rvKeypad.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
+            }
         }
+
         btnPrev.setOnClickListener {
             if (windowStartPage > 1) {
-                runSearch(currentKeyword, 1)
+                runSearch(currentKeyword, 1, recordHistory = false, focusResults = true)
             } else {
                 rvResults.scrollToPosition(0)
                 rvResults.post {
@@ -95,7 +155,7 @@ class SearchActivity : AppCompatActivity() {
                 loadMoreFailed = false
                 triggerLoadNextPage()
             } else if (currentPage < totalPages) {
-                runSearch(currentKeyword, currentPage + 1)
+                runSearch(currentKeyword, currentPage + 1, recordHistory = false, focusResults = true)
             }
         }
 
@@ -103,25 +163,62 @@ class SearchActivity : AppCompatActivity() {
             if (actionId == EditorInfo.IME_ACTION_SEARCH ||
                 (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
             ) {
-                runSearch(etSearch.text.toString(), 1)
+                handler.removeCallbacks(debouncedSearch)
+                val kw = etSearch.text.toString().trim()
+                if (kw.isNotEmpty()) {
+                    runSearch(kw, 1, recordHistory = true, focusResults = true)
+                }
                 true
             } else {
                 false
             }
         }
+        etSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (!suppressWatcher) scheduleLiveSearch()
+            }
+        })
 
-        quickAdapter = ChipAdapter { _, kw ->
-            etSearch.setText(kw)
-            runSearch(kw, 1)
+        // Built-in 6x6 A-Z / 0-9 keypad for effortless TV remote Pinyin initials entry
+        rvKeypad.layoutManager = GridLayoutManager(this, 6)
+        rvKeypad.itemAnimator = null
+        rvKeypad.adapter = KeypadAdapter(keypadChars) { ch ->
+            val cur = etSearch.text.toString()
+            if (cur.length < 24) {
+                setInputText(cur + ch)
+                scheduleLiveSearch()
+            }
         }
-        rvQuick.layoutManager = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
-        rvQuick.itemAnimator = null
-        rvQuick.adapter = quickAdapter
+
+        historyAdapter = ChipAdapter { _, kw ->
+            handler.removeCallbacks(debouncedSearch)
+            setInputText(kw)
+            runSearch(kw, 1, recordHistory = true, focusResults = true)
+        }
+        rvHistory.layoutManager = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
+        rvHistory.itemAnimator = null
+        rvHistory.adapter = historyAdapter
+
+        hotAdapter = ChipAdapter { _, kw ->
+            handler.removeCallbacks(debouncedSearch)
+            setInputText(kw)
+            runSearch(kw, 1, recordHistory = true, focusResults = true)
+        }
+        rvHot.layoutManager = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
+        rvHot.itemAnimator = null
+        rvHot.adapter = hotAdapter
+        hotAdapter.submit(hotKeywords)
 
         resultAdapter = VodGridAdapter(
             onItemFocused = { pos, _ -> maybeLoadNextPage(pos) },
             onClick = { card ->
                 val site = AdaiApp.instance.activeSite() ?: return@VodGridAdapter
+                if (currentKeyword.isNotEmpty()) {
+                    AdaiApp.instance.store.addSearchHistory(currentKeyword)
+                    refreshHistoryStrip()
+                }
                 startActivity(
                     Intent(this, DetailActivity::class.java)
                         .putExtra("vod_id", card.vodId)
@@ -131,7 +228,7 @@ class SearchActivity : AppCompatActivity() {
                 )
             }
         )
-        rvResults.layoutManager = GridLayoutManager(this, 6)
+        rvResults.layoutManager = GridLayoutManager(this, 4)
         rvResults.itemAnimator = null
         rvResults.setItemViewCacheSize(4)
         rvResults.addOnScrollListener(ScrollPauseListener())
@@ -145,7 +242,11 @@ class SearchActivity : AppCompatActivity() {
         })
         rvResults.adapter = resultAdapter
 
-        refreshQuickChips()
+        refreshHistoryStrip()
+        // Focus keypad 'A' on open so the system IME never pops up uninvited on TV boxes
+        rvKeypad.post {
+            rvKeypad.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
+        }
     }
 
     override fun onResume() {
@@ -155,20 +256,62 @@ class SearchActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        handler.removeCallbacksAndMessages(null)
         scope.cancel()
     }
 
-    private fun refreshQuickChips() {
-        val hist = AdaiApp.instance.store.listSearchHistory()
-        val combined = LinkedHashSet<String>()
-        combined.addAll(hist)
-        combined.addAll(hotKeywords)
-        quickAdapter.submit(combined.toList())
+    private fun setInputText(text: String) {
+        suppressWatcher = true
+        etSearch.setText(text)
+        etSearch.setSelection(text.length)
+        suppressWatcher = false
     }
 
-    private fun runSearch(rawKw: String, page: Int) {
+    private fun scheduleLiveSearch() {
+        handler.removeCallbacks(debouncedSearch)
+        val kw = etSearch.text.toString().trim()
+        if (kw.isEmpty()) {
+            resetSearchResults()
+            return
+        }
+        handler.postDelayed(debouncedSearch, DEBOUNCE_MS)
+    }
+
+    private fun resetSearchResults() {
+        searchJob?.cancel()
+        loadMoreJob?.cancel()
+        currentKeyword = ""
+        windowStartPage = 1
+        currentPage = 1
+        totalPages = 1
+        totalItems = 0
+        isLoadingMore = false
+        loadMoreFailed = false
+        progress.visibility = View.GONE
+        resultAdapter.submit(emptyList())
+        tvSummary.visibility = View.GONE
+        pagerBar.visibility = View.GONE
+        tvEmpty.text = DEFAULT_HINT
+        tvEmpty.visibility = View.VISIBLE
+    }
+
+    private fun refreshHistoryStrip() {
+        val hist = AdaiApp.instance.store.listSearchHistory()
+        if (hist.isEmpty()) {
+            historySection.visibility = View.GONE
+            historyAdapter.submit(emptyList())
+        } else {
+            historyAdapter.submit(hist)
+            historySection.visibility = View.VISIBLE
+        }
+    }
+
+    private fun runSearch(rawKw: String, page: Int, recordHistory: Boolean, focusResults: Boolean) {
         val kw = rawKw.trim()
-        if (kw.isEmpty()) return
+        if (kw.isEmpty()) {
+            resetSearchResults()
+            return
+        }
         val site = AdaiApp.instance.activeSite() ?: return
 
         currentKeyword = kw
@@ -176,8 +319,10 @@ class SearchActivity : AppCompatActivity() {
         currentPage = windowStartPage
         isLoadingMore = false
         loadMoreFailed = false
-        AdaiApp.instance.store.addSearchHistory(kw)
-        refreshQuickChips()
+        if (recordHistory) {
+            AdaiApp.instance.store.addSearchHistory(kw)
+            refreshHistoryStrip()
+        }
 
         searchJob?.cancel()
         loadMoreJob?.cancel()
@@ -190,6 +335,7 @@ class SearchActivity : AppCompatActivity() {
         searchJob = scope.launch {
             try {
                 val res = TvBoxApi.search(site, kw, currentPage)
+                if (kw != currentKeyword) return@launch
                 progress.visibility = View.GONE
                 totalPages = res.pageCount.coerceAtLeast(1)
                 totalItems = res.total
@@ -197,16 +343,20 @@ class SearchActivity : AppCompatActivity() {
                 resultAdapter.submit(cards)
                 rvResults.scrollToPosition(0)
                 if (cards.isEmpty()) {
-                    tvEmpty.text = "没有搜到「$kw」相关结果"
+                    tvSummary.visibility = View.GONE
+                    tvEmpty.text = "没有搜到「$kw」\n可尝试更短的拼音首字母或点击上方热搜词"
                     tvEmpty.visibility = View.VISIBLE
                     pagerBar.visibility = View.GONE
                 } else {
                     updateFooterState()
-                    rvResults.post {
-                        rvResults.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
+                    if (focusResults) {
+                        rvResults.post {
+                            rvResults.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
+                        }
                     }
                 }
             } catch (e: Throwable) {
+                if (kw != currentKeyword) return@launch
                 progress.visibility = View.GONE
                 tvEmpty.text = "搜索失败：${e.message ?: "请重试"}"
                 tvEmpty.visibility = View.VISIBLE
@@ -231,6 +381,7 @@ class SearchActivity : AppCompatActivity() {
         val nextPage = currentPage + 1
         isLoadingMore = true
         loadMoreFailed = false
+        updateFooterState()
 
         loadMoreJob?.cancel()
         loadMoreJob = scope.launch {
@@ -258,6 +409,13 @@ class SearchActivity : AppCompatActivity() {
         val reachedWindowCap = pagesInWindow >= MAX_WINDOW_PAGES && currentPage < totalPages
         val reachedEnd = currentPage >= totalPages
 
+        tvSummary.visibility = if (currentKeyword.isNotEmpty() && loadedCount > 0) View.VISIBLE else View.GONE
+        tvSummary.text = when {
+            isLoadingMore -> "已加载 $loadedCount 部 · 加载中..."
+            totalItems > 0 -> "「$currentKeyword」共 $totalItems 部"
+            else -> "「$currentKeyword」$loadedCount 部"
+        }
+
         when {
             loadMoreFailed -> {
                 pagerBar.visibility = View.VISIBLE
@@ -275,7 +433,7 @@ class SearchActivity : AppCompatActivity() {
             }
             reachedWindowCap -> {
                 pagerBar.visibility = View.VISIBLE
-                tvPage.text = "已加载 $loadedCount / ${totalItems.coerceAtLeast(loadedCount)} 条（省内存分段）"
+                tvPage.text = "已加载 $loadedCount / ${totalItems.coerceAtLeast(loadedCount)} 部（省内存分段）"
                 btnPrev.visibility = View.VISIBLE
                 btnPrev.text = if (windowStartPage > 1) "⏮ 回到第 1 页" else "▲ 回到顶部"
                 btnPrev.alpha = 1.0f
@@ -287,9 +445,9 @@ class SearchActivity : AppCompatActivity() {
                 btnNext.isFocusable = true
                 btnNext.isClickable = true
             }
-            reachedEnd && (loadedCount > 24 || windowStartPage > 1) -> {
+            reachedEnd && (loadedCount > 16 || windowStartPage > 1) -> {
                 pagerBar.visibility = View.VISIBLE
-                tvPage.text = "共 $loadedCount 条结果"
+                tvPage.text = "已到底部 · 共 $loadedCount 部"
                 btnPrev.visibility = View.VISIBLE
                 btnPrev.text = if (windowStartPage > 1) "⏮ 回到第 1 页" else "▲ 回到顶部"
                 btnPrev.alpha = 1.0f
@@ -300,6 +458,29 @@ class SearchActivity : AppCompatActivity() {
             else -> {
                 pagerBar.visibility = View.GONE
             }
+        }
+    }
+
+    private class KeypadAdapter(
+        private val keys: List<String>,
+        private val onKey: (String) -> Unit
+    ) : RecyclerView.Adapter<KeypadAdapter.VH>() {
+
+        override fun getItemCount(): Int = keys.size
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+            val v = LayoutInflater.from(parent.context).inflate(R.layout.item_key_button, parent, false)
+            return VH(v)
+        }
+
+        override fun onBindViewHolder(holder: VH, position: Int) {
+            val ch = keys[position]
+            holder.tv.text = ch
+            holder.tv.setOnClickListener { onKey(ch) }
+        }
+
+        class VH(v: View) : RecyclerView.ViewHolder(v) {
+            val tv: TextView = v.findViewById(R.id.tvKey)
         }
     }
 }
