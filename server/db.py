@@ -66,8 +66,8 @@ def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
 
 socket.getaddrinfo = _ipv4_getaddrinfo
 
-APP_DIR = os.environ.get("TVBOX_APP_DIR", "/opt/tvbox")
-DATA_DIR = os.environ.get("TVBOX_DATA_DIR", "/var/lib/tvbox")
+APP_DIR = os.environ.get("TVBOX_APP_DIR", "/srv/apps/tvbox")
+DATA_DIR = os.environ.get("TVBOX_DATA_DIR", "/srv/data/tvbox")
 DB_PATH = os.environ.get("TVBOX_DB_PATH", os.path.join(DATA_DIR, "tvbox.db"))
 SOURCES_PATH = os.environ.get("TVBOX_SOURCES_PATH", os.path.join(APP_DIR, "sources.json"))
 KIDS_KEYWORDS_PATH = os.environ.get("TVBOX_KIDS_PATH", os.path.join(APP_DIR, "kids_keywords.json"))
