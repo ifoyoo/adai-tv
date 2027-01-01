@@ -1,5 +1,6 @@
 package com.adai.tv.ui
 
+import android.content.Context
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -25,11 +26,23 @@ import com.adai.tv.data.HistoryEntry
 import com.adai.tv.data.VodItem
 import com.adai.tv.net.M3u8AdFilter
 import com.adai.tv.net.PosterLoader
+import com.adai.tv.net.TvBoxApi
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 class PlayerActivity : AppCompatActivity() {
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(UiScale.wrap(newBase))
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private lateinit var playerView: PlayerView
     private lateinit var centerStatusBox: View
@@ -70,6 +83,8 @@ class PlayerActivity : AppCompatActivity() {
     // Smart seek acceleration when holding or rapidly pressing Left / Right
     private var lastSeekKeyMs: Long = 0L
     private var seekStreak: Int = 0
+    private var autoNextRunnable: Runnable? = null
+    private var autoNextLeft: Int = 0
 
     private val handler = Handler(Looper.getMainLooper())
     private val clockFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
@@ -127,6 +142,12 @@ class PlayerActivity : AppCompatActivity() {
             finish()
             return
         }
+        val startedVod = vod!!
+        val hitSite = AdaiApp.instance.currentConfig?.sites?.firstOrNull { it.key == siteKey }
+            ?: AdaiApp.instance.activeSite()
+        if (hitSite != null) {
+            scope.launch { TvBoxApi.sendHit(hitSite, startedVod.id, "play") }
+        }
 
         val store = AdaiApp.instance.store
         preferSwDecode = store.preferSoftwareDecode
@@ -164,6 +185,7 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        cancelAutoNext()
         handler.removeCallbacks(tickRunnable)
         saveProgress()
         player?.pause()
@@ -171,6 +193,8 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        scope.cancel()
+        cancelAutoNext()
         M3u8AdFilter.onAdsFiltered = null
         handler.removeCallbacksAndMessages(null)
         saveProgress()
@@ -192,6 +216,7 @@ class PlayerActivity : AppCompatActivity() {
         }
         val ep = route.episodes[epIdx]
 
+        cancelAutoNext()
         if (resetTried) triedRoutes.clear()
         triedRoutes.add(routeIdx)
         videoResLabel = ""
@@ -241,7 +266,7 @@ class PlayerActivity : AppCompatActivity() {
                         }
                         updatePlayPauseLabel()
                     }
-                    Player.STATE_ENDED -> playNextEpisode()
+                    Player.STATE_ENDED -> scheduleAutoNext()
                     else -> {}
                 }
             }
@@ -280,7 +305,38 @@ class PlayerActivity : AppCompatActivity() {
         return true
     }
 
+    private fun cancelAutoNext() {
+        autoNextRunnable?.let { handler.removeCallbacks(it) }
+        autoNextRunnable = null
+    }
+
+    private fun scheduleAutoNext() {
+        val v = vod ?: return
+        val route = v.routes.getOrNull(routeIdx) ?: return
+        if (epIdx + 1 >= route.episodes.size) {
+            playNextEpisode()
+            return
+        }
+        cancelAutoNext()
+        autoNextLeft = 5
+        val r = object : Runnable {
+            override fun run() {
+                if (autoNextLeft <= 0) {
+                    autoNextRunnable = null
+                    playNextEpisode()
+                    return
+                }
+                showCenter("${autoNextLeft} 秒后自动播放下一集（按确认/返回取消）", loading = false, autoHide = false)
+                autoNextLeft--
+                handler.postDelayed(this, 1000L)
+            }
+        }
+        autoNextRunnable = r
+        handler.post(r)
+    }
+
     private fun playNextEpisode() {
+        cancelAutoNext()
         val v = vod ?: return
         val route = v.routes.getOrNull(routeIdx) ?: return
         if (epIdx + 1 < route.episodes.size) {
@@ -493,6 +549,14 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (autoNextRunnable != null) {
+            if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+                keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+                cancelAutoNext()
+                showCenter("已取消自动播放下一集", loading = false, autoHide = true)
+                return true
+            }
+        }
         if (sideDrawer.visibility == View.VISIBLE) {
             if (keyCode == KeyEvent.KEYCODE_BACK) {
                 sideDrawer.visibility = View.GONE

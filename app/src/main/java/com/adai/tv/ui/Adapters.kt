@@ -202,6 +202,64 @@ class VodGridAdapter(
     }
 }
 
+/** Fixed-width poster card used by the horizontal home rows. */
+class VodRowAdapter(
+    private val onClick: (CardEntry) -> Unit
+) : RecyclerView.Adapter<VodRowAdapter.VH>() {
+
+    private val items = ArrayList<CardEntry>()
+    private val seenKeys = HashSet<String>()
+
+    fun submit(list: List<CardEntry>) {
+        items.clear()
+        seenKeys.clear()
+        for (c in list) {
+            if (seenKeys.add("${c.siteKey}:${c.vodId}")) items.add(c)
+        }
+        notifyDataSetChanged()
+    }
+
+    override fun getItemCount(): Int = items.size
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+        val v = LayoutInflater.from(parent.context).inflate(R.layout.item_vod_card_row, parent, false)
+        return VH(v)
+    }
+
+    override fun onBindViewHolder(holder: VH, position: Int) {
+        val item = items[position]
+        holder.tvTitle.text = item.title
+        val cleanBadge = UiFmt.shortBadge(item.badge)
+        if (cleanBadge.isNotEmpty()) {
+            holder.tvBadge.visibility = View.VISIBLE
+            holder.tvBadge.text = cleanBadge
+        } else {
+            holder.tvBadge.visibility = View.GONE
+        }
+        if (item.sub.isNotEmpty()) {
+            holder.tvSub.visibility = View.VISIBLE
+            holder.tvSub.text = item.sub
+        } else {
+            holder.tvSub.visibility = View.GONE
+        }
+        PosterLoader.load(holder.ivPoster, item.pic)
+        holder.itemView.setOnClickListener { onClick(item) }
+    }
+
+    override fun onViewRecycled(holder: VH) {
+        super.onViewRecycled(holder)
+        holder.ivPoster.setTag(R.id.tag_poster_url, "")
+        holder.ivPoster.setImageResource(R.drawable.bg_poster_placeholder)
+    }
+
+    class VH(v: View) : RecyclerView.ViewHolder(v) {
+        val ivPoster: ImageView = v.findViewById(R.id.ivPoster)
+        val tvBadge: TextView = v.findViewById(R.id.tvBadge)
+        val tvTitle: TextView = v.findViewById(R.id.tvTitle)
+        val tvSub: TextView = v.findViewById(R.id.tvSub)
+    }
+}
+
 class ContinueAdapter(
     private val onClick: (HistoryEntry) -> Unit
 ) : RecyclerView.Adapter<ContinueAdapter.VH>() {

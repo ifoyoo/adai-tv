@@ -1,0 +1,13 @@
+[Unit]
+Description=TVBox Weekly Source Curation and Health Check
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/apps/tvbox
+Environment=PYTHONUNBUFFERED=1
+Environment=TVBOX_APP_DIR=/srv/apps/tvbox
+Environment=TVBOX_DATA_DIR=/srv/data/tvbox
+ExecStart=/bin/sh -c "/usr/bin/python3 /srv/apps/tvbox/curator.py --apply --keep 12; rc=$?; [ -d /var/lib/hb ] && echo \"rc=$rc $(date -Iseconds)\" > /var/lib/hb/tvbox-curate; exit $rc"
+Nice=10
+MemoryMax=180M

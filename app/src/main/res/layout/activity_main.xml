@@ -263,12 +263,30 @@
                 android:overScrollMode="never" />
         </LinearLayout>
 
-        <!-- Main Poster Grid -->
+        <!-- Main Poster Grid / Home sections -->
         <FrameLayout
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_marginTop="8dp"
             android:layout_weight="1">
+
+            <ScrollView
+                android:id="@+id/homeScroll"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:clipToPadding="false"
+                android:fillViewport="true"
+                android:overScrollMode="never"
+                android:scrollbars="none"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:id="@+id/homeSections"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingBottom="16dp" />
+            </ScrollView>
 
             <androidx.recyclerview.widget.RecyclerView
                 android:id="@+id/rvVods"

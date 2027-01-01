@@ -1,13 +1,19 @@
 package com.adai.tv.ui
 
+import android.content.Context
 import android.content.Intent
+import android.graphics.Typeface
 import android.os.Bundle
+import android.util.TypedValue
 import android.view.KeyEvent
 import android.view.View
+import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -15,6 +21,7 @@ import com.adai.tv.AdaiApp
 import com.adai.tv.R
 import com.adai.tv.data.CategoryItem
 import com.adai.tv.data.FilterFacets
+import com.adai.tv.data.HomeSection
 import com.adai.tv.data.SiteConfig
 import com.adai.tv.net.PosterLoader
 import com.adai.tv.net.TvBoxApi
@@ -27,6 +34,10 @@ import kotlinx.coroutines.launch
 import java.util.Calendar
 
 class MainActivity : AppCompatActivity() {
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(UiScale.wrap(newBase))
+    }
 
     companion object {
         private const val MAX_WINDOW_PAGES = 10
@@ -63,6 +74,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rvFilterSort: RecyclerView
     private lateinit var continueSection: View
     private lateinit var rvContinue: RecyclerView
+    private lateinit var homeScroll: ScrollView
+    private lateinit var homeSections: LinearLayout
     private lateinit var rvVods: RecyclerView
     private lateinit var progressBar: ProgressBar
     private lateinit var emptyBox: View
@@ -109,6 +122,7 @@ class MainActivity : AppCompatActivity() {
     private var lastLoadedConfigUrl: String = ""
     private var lastLoadedSiteKey: String = ""
     private var lastBackPressMs: Long = 0L
+    private var lastUiScale: Int = 0
 
     // ---- Mainstream-style per-channel filter vocabularies ----
     private val areaOptions = listOf(
@@ -207,6 +221,8 @@ class MainActivity : AppCompatActivity() {
         rvFilterSort = findViewById(R.id.rvFilterSort)
         continueSection = findViewById(R.id.continueSection)
         rvContinue = findViewById(R.id.rvContinue)
+        homeScroll = findViewById(R.id.homeScroll)
+        homeSections = findViewById(R.id.homeSections)
         rvVods = findViewById(R.id.rvVods)
         progressBar = findViewById(R.id.progressBar)
         emptyBox = findViewById(R.id.emptyBox)
@@ -336,14 +352,7 @@ class MainActivity : AppCompatActivity() {
         vodAdapter = VodGridAdapter(
             onItemFocused = { pos, _ -> maybeLoadNextPage(pos) },
             onClick = { card ->
-                val site = AdaiApp.instance.activeSite() ?: return@VodGridAdapter
-                startActivity(
-                    Intent(this, DetailActivity::class.java)
-                        .putExtra("vod_id", card.vodId)
-                        .putExtra("vod_name", card.title)
-                        .putExtra("vod_pic", card.pic)
-                        .putExtra("site_key", site.key)
-                )
+                openDetail(card)
             }
         )
         rvVods.layoutManager = GridLayoutManager(this, 5)
@@ -360,6 +369,7 @@ class MainActivity : AppCompatActivity() {
         })
         rvVods.adapter = vodAdapter
 
+        lastUiScale = AdaiApp.instance.store.uiScale
         bootstrapConfig()
     }
 
@@ -373,6 +383,11 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         PosterLoader.setPaused(false)
         val store = AdaiApp.instance.store
+        if (store.uiScale != lastUiScale) {
+            lastUiScale = store.uiScale
+            recreate()
+            return
+        }
         if (lastLoadedConfigUrl.isNotEmpty() && store.configUrl != lastLoadedConfigUrl) {
             bootstrapConfig()
         } else if (lastLoadedSiteKey.isNotEmpty() && store.activeSiteKey != lastLoadedSiteKey && AdaiApp.instance.currentConfig != null) {
@@ -685,9 +700,13 @@ class MainActivity : AppCompatActivity() {
                     0
                 )
                 refreshContinueStrip()
-                renderCards(home.items.map {
-                    CardEntry(it.id, it.name, it.pic, it.remarks, sub = vodMeta(it))
-                }, focusGridTop = false)
+                if (home.sections.isNotEmpty()) {
+                    renderHome(home.sections)
+                } else {
+                    renderCards(home.items.map {
+                        CardEntry(it.id, it.name, it.pic, it.remarks, sub = vodMeta(it))
+                    }, focusGridTop = false)
+                }
                 updatePagerBar()
                 showLoading(false)
                 rvChannels.post {
@@ -735,9 +754,13 @@ class MainActivity : AppCompatActivity() {
                 }
                 totalPages = vodPage.pageCount.coerceAtLeast(1)
                 totalItems = vodPage.total
-                renderCards(vodPage.items.map {
-                    CardEntry(it.id, it.name, it.pic, it.remarks, sub = vodMeta(it))
-                }, focusGridTop = focusGridTop)
+                if (catId == 0 && vodPage.sections.isNotEmpty()) {
+                    renderHome(vodPage.sections)
+                } else {
+                    renderCards(vodPage.items.map {
+                        CardEntry(it.id, it.name, it.pic, it.remarks, sub = vodMeta(it))
+                    }, focusGridTop = focusGridTop)
+                }
                 updatePagerBar()
                 showLoading(false)
                 if (vodPage.items.isEmpty()) {
@@ -814,6 +837,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderCards(cards: List<CardEntry>, focusGridTop: Boolean) {
+        homeScroll.visibility = View.GONE
+        rvVods.visibility = View.VISIBLE
         vodAdapter.submit(cards)
         rvVods.scrollToPosition(0)
         if (focusGridTop && cards.isNotEmpty()) {
@@ -821,6 +846,63 @@ class MainActivity : AppCompatActivity() {
                 rvVods.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
             }
         }
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun openDetail(card: CardEntry) {
+        val site = AdaiApp.instance.activeSite() ?: return
+        val key = card.siteKey.ifEmpty { site.key }
+        startActivity(
+            Intent(this, DetailActivity::class.java)
+                .putExtra("vod_id", card.vodId)
+                .putExtra("vod_name", card.title)
+                .putExtra("vod_pic", card.pic)
+                .putExtra("site_key", key)
+        )
+    }
+
+    /** Mainstream TV home: 热门推荐 + per-category horizontal rows, lazily rendered in one ScrollView. */
+    private fun renderHome(sections: List<HomeSection>) {
+        homeSections.removeAllViews()
+        if (sections.isEmpty()) {
+            homeScroll.visibility = View.GONE
+            rvVods.visibility = View.VISIBLE
+            return
+        }
+        val site = AdaiApp.instance.activeSite()
+        val siteKey = site?.key.orEmpty()
+        homeScroll.visibility = View.VISIBLE
+        rvVods.visibility = View.GONE
+        for (sec in sections) {
+            val title = TextView(this)
+            title.text = sec.title
+            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            title.typeface = Typeface.DEFAULT_BOLD
+            title.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+            title.setPadding(dp(6), dp(12), 0, dp(6))
+            homeSections.addView(title)
+
+            val rv = RecyclerView(this)
+            rv.layoutManager = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
+            rv.itemAnimator = null
+            rv.overScrollMode = View.OVER_SCROLL_NEVER
+            rv.clipToPadding = false
+            rv.setItemViewCacheSize(4)
+            val adapter = VodRowAdapter { card -> openDetail(card) }
+            adapter.submit(sec.items.map {
+                CardEntry(it.id, it.name, it.pic, it.remarks, sub = vodMeta(it), siteKey = siteKey)
+            })
+            rv.adapter = adapter
+            homeSections.addView(
+                rv,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        homeScroll.scrollTo(0, 0)
     }
 
     private fun updatePagerBar() {

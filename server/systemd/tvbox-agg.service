@@ -1,0 +1,29 @@
+[Unit]
+Description=TVBox Aggregator API & Android 5.1 HTTP Proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/apps/tvbox
+Environment=PYTHONUNBUFFERED=1
+Environment=MALLOC_ARENA_MAX=2
+Environment=TVBOX_APP_DIR=/srv/apps/tvbox
+Environment=TVBOX_DATA_DIR=/srv/data/tvbox
+Environment=TVBOX_HOST=0.0.0.0
+Environment=TVBOX_PORT=8080
+Environment=TVBOX_PAGE_SIZE=24
+Environment=TVBOX_HOME_LIMIT=18
+Environment=TVBOX_MAX_ROUTES=6
+Environment=TVBOX_POSTER_MAX_W=260
+Environment=TVBOX_POSTER_MAX_H=390
+Environment=TVBOX_POSTER_QUALITY=78
+Environment=PROXY_IMG=1
+Environment=PROXY_PLAY_MODE=fallback
+ExecStart=/usr/bin/python3 /srv/apps/tvbox/agg.py
+Restart=always
+RestartSec=3
+MemoryMax=180M
+
+[Install]
+WantedBy=multi-user.target

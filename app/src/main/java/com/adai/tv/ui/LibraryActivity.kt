@@ -1,5 +1,6 @@
 package com.adai.tv.ui
 
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.view.View
@@ -13,6 +14,10 @@ import com.adai.tv.R
 import com.adai.tv.net.PosterLoader
 
 class LibraryActivity : AppCompatActivity() {
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(UiScale.wrap(newBase))
+    }
 
     private lateinit var rv: RecyclerView
     private lateinit var tvEmpty: TextView

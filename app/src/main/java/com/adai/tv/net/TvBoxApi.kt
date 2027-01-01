@@ -3,6 +3,7 @@ package com.adai.tv.net
 import android.net.Uri
 import com.adai.tv.data.CategoryItem
 import com.adai.tv.data.FilterFacets
+import com.adai.tv.data.HomeSection
 import com.adai.tv.data.LiveChannel
 import com.adai.tv.data.LiveGroup
 import com.adai.tv.data.LiveSource
@@ -237,6 +238,15 @@ object TvBoxApi {
         }
     }
 
+    /** Anonymous popularity feedback: helps hot ranking adapt to what the user actually opens/plays. */
+    suspend fun sendHit(site: SiteConfig, vodId: String, kind: String = "open") {
+        try {
+            val params = mapOf("ac" to "hit", "id" to vodId, "kind" to kind)
+            extractJsonObject(fetchString(buildApiUrl(site.api, params)))
+        } catch (_: Throwable) {
+        }
+    }
+
     suspend fun fetchDetail(site: SiteConfig, vodId: String): VodItem? = withContext(Dispatchers.IO) {
         val url = buildApiUrl(site.api, mapOf("ac" to "detail", "ids" to vodId))
         val page = parseVodPage(extractJsonObject(fetchString(url)))
@@ -262,55 +272,80 @@ object TvBoxApi {
         if (listArr != null) {
             for (i in 0 until listArr.length()) {
                 val v = listArr.optJSONObject(i) ?: continue
-                val id = v.optString("vod_id", "").trim()
-                val name = v.optString("vod_name", "").trim()
-                if (id.isEmpty() || name.isEmpty()) continue
-                val versions = ArrayList<VodVersion>()
-                val verArr = v.optJSONArray("versions")
-                if (verArr != null) {
-                    for (j in 0 until verArr.length()) {
-                        val vv = verArr.optJSONObject(j) ?: continue
-                        val vid = vv.optString("vod_id", "").trim()
-                        if (vid.isEmpty()) continue
-                        versions.add(
-                            VodVersion(
-                                id = vid,
-                                name = vv.optString("vod_name", "").trim(),
-                                year = vv.optString("vod_year", "").trim(),
-                                remarks = vv.optString("vod_remarks", "").trim(),
-                                area = vv.optString("vod_area", "").trim()
-                            )
-                        )
-                    }
+                parseVodItem(v)?.let { items.add(it) }
+            }
+        }
+
+        val sections = ArrayList<HomeSection>()
+        val sectionsArr = obj.optJSONArray("sections")
+        if (sectionsArr != null) {
+            for (i in 0 until sectionsArr.length()) {
+                val s = sectionsArr.optJSONObject(i) ?: continue
+                val arr = s.optJSONArray("items") ?: continue
+                val secItems = ArrayList<VodItem>()
+                for (j in 0 until arr.length()) {
+                    val v = arr.optJSONObject(j) ?: continue
+                    parseVodItem(v)?.let { secItems.add(it) }
                 }
-                items.add(
-                    VodItem(
-                        id = id,
-                        typeId = v.optInt("type_id", 0),
-                        typeName = v.optString("type_name", ""),
-                        name = name,
-                        pic = v.optString("vod_pic", "").trim(),
-                        remarks = v.optString("vod_remarks", "").trim(),
-                        year = v.optString("vod_year", "").trim(),
-                        area = v.optString("vod_area", "").trim(),
-                        actor = v.optString("vod_actor", "").trim(),
-                        director = v.optString("vod_director", "").trim(),
-                        content = cleanHtml(v.optString("vod_content", "")),
-                        time = v.optString("vod_time", "").trim(),
-                        routes = parseRoutes(
-                            v.optString("vod_play_from", ""),
-                            v.optString("vod_play_url", "")
-                        ),
-                        versions = versions
+                if (secItems.isNotEmpty()) {
+                    sections.add(
+                        HomeSection(
+                            key = s.optString("key", ""),
+                            title = s.optString("title", "").trim(),
+                            items = secItems
+                        )
                     )
-                )
+                }
             }
         }
 
         val page = obj.optString("page", "1").toIntOrNull() ?: obj.optInt("page", 1)
         val pageCount = obj.optInt("pagecount", 1).coerceAtLeast(1)
         val total = obj.optInt("total", items.size)
-        return VodPage(page, pageCount, total, cats, items, obj.optBoolean("partial", false))
+        return VodPage(page, pageCount, total, cats, items, obj.optBoolean("partial", false), sections)
+    }
+
+    private fun parseVodItem(v: JSONObject): VodItem? {
+        val id = v.optString("vod_id", "").trim()
+        val name = v.optString("vod_name", "").trim()
+        if (id.isEmpty() || name.isEmpty()) return null
+        val versions = ArrayList<VodVersion>()
+        val verArr = v.optJSONArray("versions")
+        if (verArr != null) {
+            for (j in 0 until verArr.length()) {
+                val vv = verArr.optJSONObject(j) ?: continue
+                val vid = vv.optString("vod_id", "").trim()
+                if (vid.isEmpty()) continue
+                versions.add(
+                    VodVersion(
+                        id = vid,
+                        name = vv.optString("vod_name", "").trim(),
+                        year = vv.optString("vod_year", "").trim(),
+                        remarks = vv.optString("vod_remarks", "").trim(),
+                        area = vv.optString("vod_area", "").trim()
+                    )
+                )
+            }
+        }
+        return VodItem(
+            id = id,
+            typeId = v.optInt("type_id", 0),
+            typeName = v.optString("type_name", ""),
+            name = name,
+            pic = v.optString("vod_pic", "").trim(),
+            remarks = v.optString("vod_remarks", "").trim(),
+            year = v.optString("vod_year", "").trim(),
+            area = v.optString("vod_area", "").trim(),
+            actor = v.optString("vod_actor", "").trim(),
+            director = v.optString("vod_director", "").trim(),
+            content = cleanHtml(v.optString("vod_content", "")),
+            time = v.optString("vod_time", "").trim(),
+            routes = parseRoutes(
+                v.optString("vod_play_from", ""),
+                v.optString("vod_play_url", "")
+            ),
+            versions = versions
+        )
     }
 
     private fun parseRoutes(playFrom: String, playUrl: String): List<PlayRoute> {

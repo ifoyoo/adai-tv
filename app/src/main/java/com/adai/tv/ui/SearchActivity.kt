@@ -1,5 +1,6 @@
 package com.adai.tv.ui
 
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
@@ -35,6 +36,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 class SearchActivity : AppCompatActivity() {
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(UiScale.wrap(newBase))
+    }
 
     companion object {
         private const val MAX_WINDOW_PAGES = 10

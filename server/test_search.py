@@ -25,6 +25,7 @@ with open(os.path.join(_TMP, "data", "secret.key"), "w", encoding="utf-8") as _f
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import db  # noqa: E402
 import agg  # noqa: E402
+import sqlite3  # noqa: E402
 
 
 SOURCE = {"key": "test_src", "name": "测试源", "api": "https://example.invalid/api/", "priority": 1}
@@ -38,6 +39,7 @@ def _item(name, type_name="剧情片", **extra):
         "vod_year": "2005",
         "vod_area": "中国香港",
         "vod_remarks": "HD",
+        "vod_pic": "https://example.invalid/pic.jpg",
         "vod_content": "黑帮犯罪剧情片",
         "vod_play_from": "m3u8",
         "vod_play_url": "正片$https://example.invalid/a.m3u8",
@@ -194,6 +196,65 @@ class SearchRegressionTest(unittest.TestCase):
             self.assertGreaterEqual(facets_hk["total"], 3)
             facets_jp = agg.compute_facets(conn, 2, "jp", "", "")
             self.assertEqual(facets_jp["total"], 0)
+        finally:
+            conn.close()
+
+    def test_area_codes_backfill_and_fallback(self):
+        conn = db.connect_db()
+        try:
+            db.backfill_area_codes(conn)
+            row = conn.execute("SELECT area_codes FROM vods WHERE vod_name = '黑社会'").fetchone()
+            self.assertIn(",hk,", row["area_codes"])
+            row2 = conn.execute("SELECT area_codes FROM vods WHERE vod_name = '黑珊瑚'").fetchone()
+            self.assertIn(",cn,", row2["area_codes"])
+            # fallback from source category hints when area is empty
+            codes = db.compute_area_codes("", "国漫", "国产动漫")
+            self.assertIn(",cn,", codes)
+            codes_jp = db.compute_area_codes("", "日漫", "日本动漫")
+            self.assertIn(",jp,", codes_jp)
+            facets = agg.compute_facets(conn, 2, "", "", "")
+            self.assertGreaterEqual(facets["area"].get("hk", 0), 4)
+        finally:
+            conn.close()
+
+    def test_home_sections_include_multiple_rows(self):
+        conn = db.connect_db()
+        try:
+            sections = agg.assemble_home_sections(conn, "http://test", limit_per_section=8)
+            keys = [s["key"] for s in sections]
+            self.assertIn("movie", keys)
+            self.assertTrue(any(s["title"] == "热门推荐" for s in sections))
+            for sec in sections:
+                self.assertTrue(sec["items"])
+        finally:
+            conn.close()
+
+    def test_feedback_increases_hot_order(self):
+        conn = db.connect_db()
+        try:
+            # 黑珊瑚 starts below 黑社会 (curated tie-break); a big feedback boost should lift it.
+            with conn:
+                conn.execute("UPDATE vods SET feedback_score = 80 WHERE vod_name = '黑珊瑚'")
+            facets = agg.compute_facets(conn, 2, "", "", "")
+            self.assertGreaterEqual(facets["total"], 4)
+            row = conn.execute(
+                f"SELECT vod_name FROM vods WHERE cat_id = 2 ORDER BY {agg.HOT_EXPR} DESC LIMIT 1"
+            ).fetchone()
+            self.assertEqual(row["vod_name"], "黑珊瑚")
+        finally:
+            conn.close()
+
+    def test_diversity_interleaves_regions(self):
+        conn = db.connect_db()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM vods WHERE cat_id = 2 AND area_codes IN (',hk,', ',cn,') ORDER BY id"
+            ).fetchall()
+            out = agg._diversify_rows(rows)
+            self.assertEqual(len(out), len(rows))
+            # first two should be different regions when both exist
+            if len(rows) >= 2:
+                self.assertNotEqual(out[0]["area_codes"], out[1]["area_codes"])
         finally:
             conn.close()
 

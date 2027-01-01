@@ -1,5 +1,6 @@
 package com.adai.tv.ui
 
+import android.content.Context
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -30,6 +31,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 class LiveActivity : AppCompatActivity() {
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(UiScale.wrap(newBase))
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var fetchJob: Job? = null

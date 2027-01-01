@@ -307,6 +307,8 @@ def init_db() -> None:
                 vod_letter   TEXT DEFAULT '',
                 vod_class    TEXT DEFAULT '',
                 core_title   TEXT DEFAULT '',
+                area_codes   TEXT DEFAULT '',
+                feedback_score REAL DEFAULT 0,
                 source_count INTEGER DEFAULT 1,
                 max_ep       INTEGER DEFAULT 1,
                 rank_score   REAL DEFAULT 0,
@@ -365,15 +367,18 @@ def init_db() -> None:
             conn.execute("ALTER TABLE vods ADD COLUMN pinyin_abbr TEXT DEFAULT ''")
         if "pinyin_full" not in cols:
             conn.execute("ALTER TABLE vods ADD COLUMN pinyin_full TEXT DEFAULT ''")
-        for col in ("vod_sub", "vod_en", "vod_letter", "vod_class", "core_title"):
+        for col in ("vod_sub", "vod_en", "vod_letter", "vod_class", "core_title", "area_codes"):
             if col not in cols:
                 conn.execute(f"ALTER TABLE vods ADD COLUMN {col} TEXT DEFAULT ''")
+        if "feedback_score" not in cols:
+            conn.execute("ALTER TABLE vods ADD COLUMN feedback_score REAL DEFAULT 0")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_cat_hot ON vods(cat_id, hot_score DESC, vod_time DESC, id DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_cat_sub ON vods(cat_id, sub_type, hot_score DESC, id DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_py_abbr ON vods(pinyin_abbr)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_py_full ON vods(pinyin_full)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_year ON vods(vod_year)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_core_title ON vods(core_title, cat_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_area_codes ON vods(area_codes)")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS title_index (
@@ -563,6 +568,67 @@ def sync_vod_aliases(
             (vod_id, alias, norm, abbr, full),
         )
     return aliases
+
+
+WEST_AREA_KEYWORDS = (
+    "美国", "英国", "法国", "德国", "西班牙", "意大利", "加拿大", "澳大利亚",
+    "欧美", "俄罗斯", "瑞典", "丹麦", "挪威", "荷兰", "比利时", "波兰",
+    "爱尔兰", "土耳其", "新西兰", "巴西", "墨西哥", "阿根廷",
+)
+
+
+def compute_area_codes(vod_area: str, sub_type: str = "", type_name: str = "") -> str:
+    """Normalize raw country/region strings (and fall back to source category hints) into ,cn,jp,... codes."""
+    a = str(vod_area or "")
+    codes = set()
+    if a:
+        if ("中国大陆" in a or "大陆" in a or "国产" in a or "内地" in a or a == "中国"):
+            codes.add("cn")
+        if ("香港" in a or "港台" in a):
+            codes.add("hk")
+        if "台湾" in a:
+            codes.add("tw")
+        if "日本" in a:
+            codes.add("jp")
+        if ("韩国" in a or "韩" in a):
+            codes.add("kr")
+        if any(c in a for c in WEST_AREA_KEYWORDS):
+            codes.add("west")
+        if not codes:
+            codes.add("other")
+    if not codes:
+        hint = f"{sub_type or ''} {type_name or ''}"
+        if any(k in hint for k in ("国产", "大陆", "内地", "中国", "国漫")):
+            codes.add("cn")
+        if any(k in hint for k in ("香港", "港台", "港澳")):
+            codes.add("hk")
+        if "台湾" in hint:
+            codes.add("tw")
+        if any(k in hint for k in ("日本", "日漫", "日剧", "日韩")):
+            codes.add("jp")
+        if any(k in hint for k in ("韩国", "韩剧", "韩综", "日韩")):
+            codes.add("kr")
+        if any(k in hint for k in ("欧美", "美国", "英国")):
+            codes.add("west")
+        if any(k in hint for k in ("泰国", "泰剧")):
+            codes.add("other")
+    if not codes:
+        return ""
+    return "," + ",".join(sorted(codes)) + ","
+
+
+def backfill_area_codes(conn: sqlite3.Connection) -> int:
+    rows = conn.execute(
+        "SELECT v.id, v.vod_area, v.sub_type, COALESCE((SELECT vs.source_type_name FROM vod_sources vs WHERE vs.vod_id = v.id ORDER BY vs.source_priority LIMIT 1), '') AS tn FROM vods v"
+    ).fetchall()
+    updates = []
+    for r in rows:
+        codes = compute_area_codes(r["vod_area"] or "", r["sub_type"] or "", r["tn"] or "")
+        updates.append((codes, r["id"]))
+    if updates:
+        with conn:
+            conn.executemany("UPDATE vods SET area_codes = ? WHERE id = ?", updates)
+    return len(updates)
 
 
 def backfill_core_titles(conn: sqlite3.Connection) -> int:
@@ -1274,6 +1340,25 @@ _CAT_TAG_RULES = {
 }
 
 
+_TAG_OVERRIDES: Optional[Dict[str, List[str]]] = None
+
+
+def _load_tag_overrides() -> Dict[str, List[str]]:
+    global _TAG_OVERRIDES
+    if _TAG_OVERRIDES is None:
+        path = os.path.join(APP_DIR, "tag_overrides.json")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            _TAG_OVERRIDES = {
+                normalize_title(k): [str(t).strip() for t in v if str(t).strip()]
+                for k, v in raw.items() if isinstance(v, list)
+            }
+        except Exception:
+            _TAG_OVERRIDES = {}
+    return _TAG_OVERRIDES
+
+
 def compute_tags(
     cat_id: int,
     vod_name: str,
@@ -1313,6 +1398,9 @@ def compute_tags(
             tags.add(tag)
     if not tags and cat_id in (3, 4, 5, 6):
         tags.add("drama" if cat_id == 3 else "life")
+    override = _load_tag_overrides().get(normalize_title(vod_name))
+    if override is not None:
+        tags = set(override)
     return sorted(tags)
 
 
@@ -1624,16 +1712,17 @@ def upsert_items(
                 tags, vod_sub, vod_en, vod_letter, vod_class, core,
             ) = row
 
+            area_codes = compute_area_codes(vod_area, sub_type, raw_tn)
             init_rank = compute_rank_score(vod_time, 1, vod_remarks, vod_name, vod_pic, cat_id)
             conn.execute(
                 """
                 INSERT INTO vods (
                     merge_key, norm_title, cat_id, sub_type, is_kids, vod_name, vod_pic, vod_remarks,
                     vod_year, vod_area, vod_actor, vod_director, vod_content,
-                    vod_time, vod_sub, vod_en, vod_letter, vod_class, core_title,
+                    vod_time, vod_sub, vod_en, vod_letter, vod_class, core_title, area_codes,
                     source_count, rank_score, pinyin_abbr, pinyin_full, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
                 ON CONFLICT(merge_key) DO UPDATE SET
                     is_kids      = CASE WHEN cat_id = 2 THEN 0 ELSE MAX(is_kids, excluded.is_kids) END,
                     sub_type     = CASE WHEN sub_type = '' AND excluded.sub_type != '' THEN excluded.sub_type ELSE sub_type END,
@@ -1653,12 +1742,13 @@ def upsert_items(
                     vod_letter   = CASE WHEN excluded.vod_letter != '' THEN excluded.vod_letter ELSE vod_letter END,
                     vod_class    = CASE WHEN excluded.vod_class != '' THEN excluded.vod_class ELSE vod_class END,
                     core_title   = excluded.core_title,
+                    area_codes   = CASE WHEN excluded.area_codes != '' THEN excluded.area_codes ELSE area_codes END,
                     updated_at   = excluded.updated_at
                 """,
                 (
                     mkey, norm, cat_id, sub_type, is_kids, vod_name, vod_pic, vod_remarks,
                     vod_year, vod_area, vod_actor, vod_director, vod_content,
-                    vod_time, vod_sub, vod_en, vod_letter, vod_class, core,
+                    vod_time, vod_sub, vod_en, vod_letter, vod_class, core, area_codes,
                     init_rank, py_abbr, py_full, now,
                 ),
             )

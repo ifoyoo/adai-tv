@@ -1,5 +1,6 @@
 package com.adai.tv.ui
 
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.view.View
@@ -25,6 +26,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 class DetailActivity : AppCompatActivity() {
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(UiScale.wrap(newBase))
+    }
 
     companion object {
         private const val EP_RANGE_SIZE = 30
@@ -155,6 +160,7 @@ class DetailActivity : AppCompatActivity() {
                 currentVod = item
                 detailContentArea.visibility = View.VISIBLE
                 bindVod(item)
+                scope.launch { TvBoxApi.sendHit(site, item.id, "open") }
             } catch (e: Throwable) {
                 progress.visibility = View.GONE
                 btnPlayNow.text = "↻ 重新加载"
@@ -239,7 +245,15 @@ class DetailActivity : AppCompatActivity() {
         val slice = route.episodes.subList(start, end)
         val watchedGlobal = history?.epIndex ?: -1
         val watchedLocal = if (watchedGlobal in start until end) watchedGlobal - start else -1
-        epAdapter.submit(slice.map { it.name }, watchedLocal)
+        val posMs = history?.positionMs ?: 0L
+        epAdapter.submit(slice.mapIndexed { idx, ep ->
+            val global = start + idx
+            when {
+                global == watchedGlobal && posMs > 5000L -> "▶ ${ep.name}"
+                watchedGlobal >= 0 && global <= watchedGlobal -> "✓ ${ep.name}"
+                else -> ep.name
+            }
+        }, watchedLocal)
     }
 
     private fun refreshHistoryAndFavUi() {

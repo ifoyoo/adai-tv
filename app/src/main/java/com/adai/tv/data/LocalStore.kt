@@ -20,6 +20,7 @@ class LocalStore(context: Context) {
         private const val KEY_LAST_LIVE_CH = "last_live_ch"
         private const val KEY_SKIP_INTRO_SEC = "skip_intro_sec"
         private const val KEY_AD_FILTER = "ad_filter_enabled"
+        private const val KEY_UI_SCALE = "ui_scale"
     }
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -41,6 +42,11 @@ class LocalStore(context: Context) {
     var activeSiteKey: String
         get() = prefs.getString(KEY_ACTIVE_SITE, "") ?: ""
         set(value) = prefs.edit().putString(KEY_ACTIVE_SITE, value).apply()
+
+    // 0=标准, 1=大, 2=特大
+    var uiScale: Int
+        get() = prefs.getInt(KEY_UI_SCALE, 0).coerceIn(0, 2)
+        set(value) = prefs.edit().putInt(KEY_UI_SCALE, value.coerceIn(0, 2)).apply()
 
     var preferSoftwareDecode: Boolean
         get() = prefs.getBoolean(KEY_DECODE_SW, false)

@@ -1,6 +1,7 @@
 package com.adai.tv.ui
 
 import android.os.Build
+import android.content.Context
 import android.os.Bundle
 import android.view.View
 import android.widget.EditText
@@ -15,12 +16,17 @@ import com.adai.tv.net.PosterLoader
 
 class SettingsActivity : AppCompatActivity() {
 
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(UiScale.wrap(newBase))
+    }
+
     private lateinit var etUrl: EditText
     private lateinit var btnDecode: TextView
     private lateinit var btnAspect: TextView
     private lateinit var btnAdFilter: TextView
     private lateinit var btnCache: TextView
     private lateinit var btnSite: TextView
+    private lateinit var btnUiScale: TextView
     private lateinit var tvSysInfo: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -33,6 +39,7 @@ class SettingsActivity : AppCompatActivity() {
         btnAdFilter = findViewById(R.id.btnToggleAdFilter)
         btnCache = findViewById(R.id.btnClearCache)
         btnSite = findViewById(R.id.btnSwitchSite)
+        btnUiScale = findViewById(R.id.btnUiScale)
         tvSysInfo = findViewById(R.id.tvSysInfo)
 
         etUrl.setText(AdaiApp.instance.store.configUrl)
@@ -93,6 +100,13 @@ class SettingsActivity : AppCompatActivity() {
             refreshLabels()
         }
 
+        btnUiScale.setOnClickListener {
+            val store = AdaiApp.instance.store
+            store.uiScale = (store.uiScale + 1) % 3
+            Toast.makeText(this, "界面字号：" + UiScale.label(store.uiScale), Toast.LENGTH_SHORT).show()
+            recreate()
+        }
+
         btnSite.setOnClickListener {
             val cfg = AdaiApp.instance.currentConfig
             if (cfg == null || cfg.sites.size <= 1) {
@@ -126,6 +140,7 @@ class SettingsActivity : AppCompatActivity() {
         val site = AdaiApp.instance.activeSite()
         val liveCnt = AdaiApp.instance.currentConfig?.lives?.size ?: 0
         btnSite.text = "当前影视站：${site?.name ?: "未加载"}"
+        btnUiScale.text = "界面字号：${UiScale.label(store.uiScale)}"
 
         val rt = Runtime.getRuntime()
         val usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)

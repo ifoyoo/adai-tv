@@ -1,0 +1,10 @@
+[Unit]
+Description=Run TVBox Weekly Source Curation every Sunday at 03:30
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00
+RandomizedDelaySec=600
+Persistent=true
+
+[Install]
+WantedBy=timers.target

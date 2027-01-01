@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.8.0
+
+- Redesign Home into mainstream TV layout: "热门推荐" hero row plus horizontal rows for 电影热榜 / 热播剧 / 动漫精选 / 少儿动画 / 纪录片 / 综艺; server `ac=list` now returns `sections`.
+- Region normalization: new `area_codes` column with fallback from source category hints (国漫/日漫 etc.), used by area filters and facet counts.
+- Type tags now consume real upstream `vod_class`; add manual override file `server/tag_overrides.json` to fix mis-tagged titles.
+- "全部" hot lists diversify regions within each page so anime/movies are not dominated by a single region.
+- Anonymous open/play feedback (`ac=hit`) boosts popular titles; client sends open from Detail and play from Player.
+- New monitoring dashboard at `/api.php/dashboard` (or local `:8080/dashboard`) with DB stats, zero/low-hit searches, recent searches and source health; add weekly full title-index refresh timer and systemd unit files under `server/systemd/`.
+- Settings adds UI font scale 标准 / 大 / 特大; Player adds 5-second auto-next countdown with cancel; Detail marks watched episodes (✓ / ▶).
+- Server regression tests expanded to 14 cases.
+
 ## v1.7.0
 
 - Search accuracy: store upstream aliases (`vod_sub`), English titles (`vod_en`), `vod_class` and normalize traditional Chinese; search matches aliases/English/pinyin aliases (e.g. `龙城岁月`, `Election`, `lcsy` → 《黑社会》).

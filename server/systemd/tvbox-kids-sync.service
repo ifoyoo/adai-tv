@@ -1,0 +1,13 @@
+[Unit]
+Description=TVBox Daily Kids Cartoon Harvester
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/apps/tvbox
+Environment=PYTHONUNBUFFERED=1
+Environment=TVBOX_APP_DIR=/srv/apps/tvbox
+Environment=TVBOX_DATA_DIR=/srv/data/tvbox
+ExecStart=/usr/bin/python3 /srv/apps/tvbox/sync.py --kids --prune-cache
+Nice=10
+MemoryMax=180M

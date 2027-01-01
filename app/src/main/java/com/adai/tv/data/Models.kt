@@ -67,13 +67,20 @@ data class FilterFacets(
     val years: Map<String, Int>
 )
 
+data class HomeSection(
+    val key: String,
+    val title: String,
+    val items: List<VodItem>
+)
+
 data class VodPage(
     val page: Int,
     val pageCount: Int,
     val total: Int,
     val categories: List<CategoryItem>,
     val items: List<VodItem>,
-    val partial: Boolean = false
+    val partial: Boolean = false,
+    val sections: List<HomeSection> = emptyList()
 )
 
 data class HistoryEntry(

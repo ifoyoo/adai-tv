@@ -6,6 +6,7 @@ import ctypes
 import concurrent.futures
 import hashlib
 import hmac
+import html as _html
 import io
 import ipaddress
 import json
@@ -512,7 +513,7 @@ def _rank_search_candidates(
     rows = conn.execute(
         f"""
         SELECT id, vod_name, norm_title, pinyin_abbr, pinyin_full,
-               vod_actor, vod_director, source_count, hot_score, vod_time
+               vod_actor, vod_director, source_count, hot_score, feedback_score, vod_time
         FROM vods WHERE id IN ({ph})
         """,
         ids,
@@ -612,7 +613,7 @@ def _rank_search_candidates(
             tier,
             -int(r["source_count"] or 0),
             0 if norm in _classic_norm_set() else 1,
-            -float(r["hot_score"] or 0),
+            -(float(r["hot_score"] or 0) + float(r["feedback_score"] or 0)),
             len(name),
             r["vod_time"] or "",
             -int(r["id"]),
@@ -852,37 +853,39 @@ def perform_search(wd: str, pg: int, base_url: str, allow_remote: bool = True) -
         conn.close()
 
 
+HOT_EXPR = "hot_score + COALESCE(feedback_score, 0)"
+
 CHANNEL_QUERIES = {
-    10: ("cat_id = 2 AND vod_pic != ''", "hot_score DESC, vod_time DESC, id DESC"),
-    11: ("cat_id = 3 AND vod_pic != ''", "hot_score DESC, vod_time DESC, id DESC"),
-    1:  ("is_kids = 1", "hot_score DESC, rank_score DESC, id DESC"),
-    2:  ("cat_id = 2", "hot_score DESC, source_count DESC, vod_time DESC, id DESC"),
-    3:  ("cat_id = 3", "hot_score DESC, source_count DESC, vod_time DESC, id DESC"),
-    4:  ("cat_id = 4", "hot_score DESC, source_count DESC, vod_time DESC, id DESC"),
-    5:  ("cat_id = 5", "hot_score DESC, source_count DESC, vod_time DESC, id DESC"),
-    6:  ("cat_id = 6", "hot_score DESC, source_count DESC, vod_time DESC, id DESC"),
-    21: ("cat_id = 2 AND sub_type IN ('动作片','战争片')", "hot_score DESC, vod_time DESC, id DESC"),
-    22: ("cat_id = 2 AND sub_type = '喜剧片'", "hot_score DESC, vod_time DESC, id DESC"),
-    23: ("cat_id = 2 AND sub_type IN ('科幻片','奇幻片','冒险片','灾难片')", "hot_score DESC, vod_time DESC, id DESC"),
-    24: ("cat_id = 2 AND sub_type IN ('剧情片','历史片','家庭片')", "hot_score DESC, vod_time DESC, id DESC"),
-    25: ("cat_id = 2 AND sub_type = '爱情片'", "hot_score DESC, vod_time DESC, id DESC"),
-    26: ("cat_id = 2 AND sub_type IN ('恐怖片','惊悚片','悬疑片','犯罪片')", "hot_score DESC, vod_time DESC, id DESC"),
-    27: ("(sub_type = '动画电影' OR (is_kids = 1 AND max_ep <= 2))", "hot_score DESC, vod_time DESC, id DESC"),
-    31: ("cat_id = 3 AND sub_type = '国产剧'", "hot_score DESC, vod_time DESC, id DESC"),
-    32: ("cat_id = 3 AND sub_type = '欧美剧'", "hot_score DESC, vod_time DESC, id DESC"),
-    33: ("cat_id = 3 AND sub_type IN ('韩剧','日剧')", "hot_score DESC, vod_time DESC, id DESC"),
-    34: ("cat_id = 3 AND sub_type = '港台剧'", "hot_score DESC, vod_time DESC, id DESC"),
+    10: ("cat_id = 2 AND vod_pic != ''", f"{HOT_EXPR} DESC, vod_time DESC, id DESC"),
+    11: ("cat_id = 3 AND vod_pic != ''", f"{HOT_EXPR} DESC, vod_time DESC, id DESC"),
+    1:  ("is_kids = 1", f"{HOT_EXPR} DESC, rank_score DESC, id DESC"),
+    2:  ("cat_id = 2", f"{HOT_EXPR} DESC, source_count DESC, vod_time DESC, id DESC"),
+    3:  ("cat_id = 3", f"{HOT_EXPR} DESC, source_count DESC, vod_time DESC, id DESC"),
+    4:  ("cat_id = 4", f"{HOT_EXPR} DESC, source_count DESC, vod_time DESC, id DESC"),
+    5:  ("cat_id = 5", f"{HOT_EXPR} DESC, source_count DESC, vod_time DESC, id DESC"),
+    6:  ("cat_id = 6", f"{HOT_EXPR} DESC, source_count DESC, vod_time DESC, id DESC"),
+    21: ("cat_id = 2 AND sub_type IN ('动作片','战争片')", f"{HOT_EXPR} DESC, vod_time DESC, id DESC"),
+    22: ("cat_id = 2 AND sub_type = '喜剧片'", f"{HOT_EXPR} DESC, vod_time DESC, id DESC"),
+    23: ("cat_id = 2 AND sub_type IN ('科幻片','奇幻片','冒险片','灾难片')", f"{HOT_EXPR} DESC, vod_time DESC, id DESC"),
+    24: ("cat_id = 2 AND sub_type IN ('剧情片','历史片','家庭片')", f"{HOT_EXPR} DESC, vod_time DESC, id DESC"),
+    25: ("cat_id = 2 AND sub_type = '爱情片'", f"{HOT_EXPR} DESC, vod_time DESC, id DESC"),
+    26: ("cat_id = 2 AND sub_type IN ('恐怖片','惊悚片','悬疑片','犯罪片')", f"{HOT_EXPR} DESC, vod_time DESC, id DESC"),
+    27: ("(sub_type = '动画电影' OR (is_kids = 1 AND max_ep <= 2))", f"{HOT_EXPR} DESC, vod_time DESC, id DESC"),
+    31: ("cat_id = 3 AND sub_type = '国产剧'", f"{HOT_EXPR} DESC, vod_time DESC, id DESC"),
+    32: ("cat_id = 3 AND sub_type = '欧美剧'", f"{HOT_EXPR} DESC, vod_time DESC, id DESC"),
+    33: ("cat_id = 3 AND sub_type IN ('韩剧','日剧')", f"{HOT_EXPR} DESC, vod_time DESC, id DESC"),
+    34: ("cat_id = 3 AND sub_type = '港台剧'", f"{HOT_EXPR} DESC, vod_time DESC, id DESC"),
 }
 
 SORT_SQL = {
-    "hot": "hot_score DESC, source_count DESC, vod_time DESC, id DESC",
-    "new": "vod_time DESC, hot_score DESC, source_count DESC, id DESC",
+    "hot": f"{HOT_EXPR} DESC, source_count DESC, vod_time DESC, id DESC",
+    "new": f"vod_time DESC, {HOT_EXPR} DESC, source_count DESC, id DESC",
     "classic": (
         "(CASE WHEN CAST(substr(vod_year, 1, 4) AS INTEGER) BETWEEN 1950 AND 2020 THEN 0 ELSE 1 END) ASC, "
         "source_count DESC, "
         "(CASE WHEN vod_remarks NOT LIKE '%TC%' AND vod_remarks NOT LIKE '%枪%' "
         "AND vod_remarks NOT LIKE '%尝鲜%' THEN 1 ELSE 0 END) DESC, "
-        "hot_score DESC, id DESC"
+        f"{HOT_EXPR} DESC, id DESC"
     ),
 }
 
@@ -897,32 +900,10 @@ AREA_KEYS = ("cn", "hk", "tw", "jp", "kr", "west", "other")
 def _area_filter_sql(area_filter: str):
     if not area_filter:
         return "", []
-    cn_sql = (
-        "(vod_area LIKE '%中国大陆%' OR vod_area LIKE '%大陆%' OR vod_area LIKE '%国产%' "
-        "OR vod_area LIKE '%内地%' OR vod_area = '中国')"
-    )
-    hk_sql = "(vod_area LIKE '%香港%' OR vod_area LIKE '%港台%')"
-    tw_sql = "(vod_area LIKE '%台湾%')"
-    jp_sql = "(vod_area LIKE '%日本%')"
-    kr_sql = "(vod_area LIKE '%韩国%' OR vod_area LIKE '%韩%')"
-    west_sql = "(" + " OR ".join("vod_area LIKE ?" for _ in WEST_COUNTRIES) + ")"
-    west_params = [f"%{c}%" for c in WEST_COUNTRIES]
-    if area_filter == "cn":
-        return cn_sql, []
-    if area_filter == "hk":
-        return hk_sql, []
-    if area_filter == "tw":
-        return tw_sql, []
-    if area_filter == "jp":
-        return jp_sql, []
-    if area_filter == "kr":
-        return kr_sql, []
-    if area_filter in ("west", "us", "eu"):
-        return west_sql, west_params
-    if area_filter == "other":
-        combined = " OR ".join([cn_sql, hk_sql, tw_sql, jp_sql, kr_sql, west_sql])
-        return f"(vod_area != '' AND NOT ({combined}))", west_params
-    return "", []
+    key = "west" if area_filter in ("us", "eu") else area_filter
+    if key not in AREA_KEYS:
+        return "", []
+    return "area_codes LIKE ?", [f"%,{key},%"]
 
 
 def _year_filter_sql(year_filter: str):
@@ -1008,15 +989,12 @@ def compute_facets(conn, t: int, area_filter: str, year_filter: str, genre_filte
     out["area"]["__all__"] = conn.execute(f"SELECT COUNT(*) FROM vods WHERE {where_a}", params_a).fetchone()[0]
     counts = {k: 0 for k in AREA_KEYS}
     for r in conn.execute(
-        f"SELECT vod_area, COUNT(*) AS n FROM vods WHERE {where_a} GROUP BY vod_area",
+        f"SELECT area_codes, COUNT(*) AS n FROM vods WHERE {where_a} GROUP BY area_codes",
         params_a,
     ).fetchall():
-        a = r["vod_area"] or ""
-        if not a:
-            continue
-        for k in AREA_KEYS:
-            if _area_key_match(a, k):
-                counts[k] += r["n"]
+        for c in (r["area_codes"] or "").strip(",").split(","):
+            if c in counts:
+                counts[c] += r["n"]
     out["area"].update(counts)
 
     # year counts: keep genre + area, ignore current year
@@ -1030,6 +1008,63 @@ def compute_facets(conn, t: int, area_filter: str, year_filter: str, genre_filte
         if y.isdigit() and len(y) == 4:
             out["year"][y] = r["n"]
     return out
+
+
+def _diversify_rows(rows):
+    """Round-robin regions within a page so the "全部" list does not become one-region-only."""
+    if len(rows) <= 2:
+        return list(rows)
+    buckets = {}
+    order = []
+    for r in rows:
+        keys = r.keys()
+        codes = (r["area_codes"] or "").strip(",").split(",") if "area_codes" in keys else []
+        code = codes[0] if codes and codes[0] else "unknown"
+        if code not in buckets:
+            buckets[code] = []
+            order.append(code)
+        buckets[code].append(r)
+    if len(buckets) <= 1:
+        return list(rows)
+    out = []
+    idx = 0
+    while len(out) < len(rows):
+        progressed = False
+        for k in order:
+            if idx < len(buckets[k]):
+                out.append(buckets[k][idx])
+                progressed = True
+        idx += 1
+        if not progressed:
+            break
+    return out
+
+
+HOME_SECTION_SPECS = [
+    ("hot", "热门推荐", "vod_pic != ''", False),
+    ("movie", "电影热榜", "cat_id = 2 AND vod_pic != ''", True),
+    ("drama", "热播剧", "cat_id = 3 AND vod_pic != ''", True),
+    ("anime", "动漫精选", "cat_id = 4 AND vod_pic != ''", True),
+    ("kids", "少儿动画", "is_kids = 1 AND vod_pic != ''", True),
+    ("doc", "纪录片", "cat_id = 5 AND vod_pic != ''", True),
+    ("variety", "综艺", "cat_id = 6 AND vod_pic != ''", True),
+]
+
+
+def assemble_home_sections(conn, base_url: str, limit_per_section: int = 8):
+    sections = []
+    for key, title, where, diversify in HOME_SECTION_SPECS:
+        rows = conn.execute(
+            f"SELECT * FROM vods WHERE ({where}) ORDER BY {HOT_EXPR} DESC, source_count DESC, "
+            f"vod_time DESC, id DESC LIMIT ?",
+            (limit_per_section * 2 if diversify else limit_per_section,),
+        ).fetchall()
+        if diversify:
+            rows = _diversify_rows(rows)[:limit_per_section]
+        items = assemble_vods(conn, rows, base_url, full_routes=False)
+        if items:
+            sections.append({"key": key, "title": title, "items": items})
+    return sections
 
 
 def assemble_detail_with_variants(conn, req_ids: List[int], base_url: str) -> List[Dict]:
@@ -1046,7 +1081,7 @@ def assemble_detail_with_variants(conn, req_ids: List[int], base_url: str) -> Li
                 """
                 SELECT * FROM vods
                 WHERE core_title = ? AND cat_id = ? AND id != ?
-                ORDER BY hot_score DESC, source_count DESC, id ASC LIMIT 7
+                ORDER BY hot_score + COALESCE(feedback_score, 0) DESC, source_count DESC, id ASC LIMIT 7
                 """,
                 (core, base_row["cat_id"], rid),
             ).fetchall()
@@ -1186,6 +1221,8 @@ class TVBoxHandler(BaseHTTPRequestHandler):
                 self._handle_proxy_m3u8(q)
             elif path == "/api.php/proxy/seg":
                 self._handle_proxy_seg(q)
+            elif path in ("/dashboard", "/api.php/dashboard"):
+                self._handle_dashboard()
             elif path.startswith("/api.php"):
                 self._handle_vod_api(q)
             else:
@@ -1197,6 +1234,97 @@ class TVBoxHandler(BaseHTTPRequestHandler):
                 self._send_json({"code": 0, "msg": str(e)[:120], "list": []}, status=500)
             except Exception:
                 pass
+
+    def _handle_dashboard(self) -> None:
+        conn = db.connect_db()
+        try:
+            total_vods = conn.execute("SELECT COUNT(*) FROM vods").fetchone()[0]
+            total_routes = conn.execute("SELECT COUNT(*) FROM vod_sources").fetchone()[0]
+            title_index = conn.execute("SELECT COUNT(*) FROM title_index").fetchone()[0]
+            aliases = conn.execute("SELECT COUNT(*) FROM vod_aliases").fetchone()[0]
+            tags = conn.execute("SELECT COUNT(*) FROM vods WHERE feedback_score > 0").fetchone()[0]
+            logs = conn.execute("SELECT COUNT(*) FROM search_log").fetchone()[0]
+            zero = conn.execute(
+                "SELECT keyword, COUNT(*) AS n, MAX(ts) AS last_ts FROM search_log "
+                "WHERE total_hits = 0 GROUP BY keyword ORDER BY n DESC, last_ts DESC LIMIT 25"
+            ).fetchall()
+            low = conn.execute(
+                "SELECT keyword, COUNT(*) AS n, MIN(total_hits) AS min_hits, MAX(ts) AS last_ts "
+                "FROM search_log WHERE total_hits BETWEEN 1 AND 3 "
+                "GROUP BY keyword ORDER BY n DESC, last_ts DESC LIMIT 25"
+            ).fetchall()
+            recent = conn.execute(
+                "SELECT keyword, local_hits, remote_hits, total_hits, elapsed_ms, ts, cached "
+                "FROM search_log ORDER BY id DESC LIMIT 25"
+            ).fetchall()
+            health = db.get_source_health_map(conn)
+        finally:
+            conn.close()
+        now = int(time.time())
+        def esc(v):
+            return _html.escape(str(v))
+        def ts(v):
+            try:
+                return time.strftime("%m-%d %H:%M", time.localtime(int(v)))
+            except Exception:
+                return str(v)
+        zero_rows = "".join(
+            f"<tr><td>{esc(r['keyword'])}</td><td>{r['n']}</td><td>{ts(r['last_ts'])}</td></tr>" for r in zero
+        ) or "<tr><td colspan=3>暂无零结果搜索</td></tr>"
+        low_rows = "".join(
+            f"<tr><td>{esc(r['keyword'])}</td><td>{r['n']}</td><td>{r['min_hits']}</td><td>{ts(r['last_ts'])}</td></tr>"
+            for r in low
+        ) or "<tr><td colspan=4>暂无低命中搜索</td></tr>"
+        recent_rows = "".join(
+            f"<tr><td>{esc(r['keyword'])}</td><td>{r['total_hits']}</td><td>{r['local_hits']}</td>"
+            f"<td>{r['remote_hits']}</td><td>{r['elapsed_ms']} ms</td><td>{'缓存' if r['cached'] else '实时'}</td>"
+            f"<td>{ts(r['ts'])}</td></tr>" for r in recent
+        ) or "<tr><td colspan=7>暂无搜索记录</td></tr>"
+        health_rows = "".join(
+            f"<tr><td>{esc(k)}</td><td>{v.get('avg_latency_ms', 0)} ms</td><td>{v.get('fail_count', 0)}</td>"
+            f"<td>{ts(v.get('last_ok_at', 0)) if v.get('last_ok_at') else '-'}</td>"
+            f"<td>{'冷却' if v.get('cooldown_until', 0) > now else '正常'}</td></tr>"
+            for k, v in sorted(health.items())
+        ) or "<tr><td colspan=5>暂无源健康数据</td></tr>"
+        with _SEARCH_CACHE_LOCK:
+            cache_n = len(_SEARCH_CACHE)
+        body = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="30">
+<title>阿呆 TV 监控面板</title>
+<style>
+body{{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;background:#0e121a;color:#e5e7eb;margin:0;padding:24px}}
+h1{{color:#38bdf8;margin:0 0 16px;font-size:26px}} h2{{color:#fbbf24;font-size:18px;margin:24px 0 10px}}
+.cards{{display:flex;flex-wrap:wrap;gap:12px}} .card{{background:#181f2c;border:1px solid #263348;border-radius:14px;padding:14px 18px;min-width:150px}}
+.card .v{{font-size:28px;font-weight:700;color:#f8fafc}} .card .k{{font-size:13px;color:#94a3b8;margin-top:4px}}
+table{{border-collapse:collapse;width:100%;background:#141b27;border-radius:12px;overflow:hidden}}
+th,td{{padding:9px 12px;text-align:left;border-bottom:1px solid #222d40;font-size:14px}} th{{color:#94a3b8;font-weight:600}}
+.wrap{{overflow:auto}} .muted{{color:#94a3b8;font-size:13px;margin-top:16px}}
+</style></head><body>
+<h1>阿呆 TV 监控面板</h1>
+<div class="cards">
+<div class="card"><div class="v">{total_vods}</div><div class="k">影片总数</div></div>
+<div class="card"><div class="v">{total_routes}</div><div class="k">播放线路</div></div>
+<div class="card"><div class="v">{title_index}</div><div class="k">拼音词典标题</div></div>
+<div class="card"><div class="v">{aliases}</div><div class="k">别名/英文名</div></div>
+<div class="card"><div class="v">{logs}</div><div class="k">搜索日志</div></div>
+<div class="card"><div class="v">{cache_n}</div><div class="k">搜索缓存条目</div></div>
+<div class="card"><div class="v">{int(time.time() - START_TIME)}s</div><div class="k">运行时长</div></div>
+</div>
+<h2>零结果搜索（需要补词典/种子）</h2><div class="wrap"><table><tr><th>关键词</th><th>次数</th><th>最近</th></tr>{zero_rows}</table></div>
+<h2>低命中搜索（1-3 条）</h2><div class="wrap"><table><tr><th>关键词</th><th>次数</th><th>最少命中</th><th>最近</th></tr>{low_rows}</table></div>
+<h2>最近搜索</h2><div class="wrap"><table><tr><th>关键词</th><th>总命中</th><th>本地命中</th><th>上游入库</th><th>耗时</th><th>来源</th><th>时间</th></tr>{recent_rows}</table></div>
+<h2>上游源健康</h2><div class="wrap"><table><tr><th>源</th><th>平均延迟</th><th>失败次数</th><th>最近成功</th><th>状态</th></tr>{health_rows}</table></div>
+<div class="muted">每 30 秒自动刷新 · <a style="color:#38bdf8" href="/api.php/search_stats">search_stats JSON</a> · <a style="color:#38bdf8" href="/api.php/health">health JSON</a></div>
+</body></html>"""
+        data = body.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
 
     def _handle_health(self) -> None:
         conn = db.connect_db()
@@ -1296,6 +1424,27 @@ class TVBoxHandler(BaseHTTPRequestHandler):
             self._send_json({"code": 1, "total": total_logs, "zero": zero, "low": low, "recent": recent})
             return
 
+        # 0.7 Anonymous open/play feedback used by hot ranking (no user identity stored)
+        if ac == "hit":
+            vid_raw = (q.get("id", [""])[0] or "").strip()
+            kind = (q.get("kind", ["open"])[0] or "open").strip().lower()
+            if not vid_raw.isdigit():
+                self._send_json({"code": 0, "msg": "invalid id"})
+                return
+            delta = 3.0 if kind == "play" else 1.0
+            conn = db.connect_db()
+            try:
+                with conn:
+                    cur = conn.execute(
+                        "UPDATE vods SET feedback_score = MIN(80, COALESCE(feedback_score, 0) + ?) WHERE id = ?",
+                        (delta, int(vid_raw)),
+                    )
+                ok = cur.rowcount > 0
+            finally:
+                conn.close()
+            self._send_json({"code": 1 if ok else 0})
+            return
+
         # 1. Detail by single or comma-separated batch IDs
         if ids_raw:
             req_ids = []
@@ -1344,7 +1493,7 @@ class TVBoxHandler(BaseHTTPRequestHandler):
                     """
                     SELECT * FROM vods
                     WHERE vod_pic != '' AND source_count >= 3
-                    ORDER BY hot_score DESC, vod_time DESC, id DESC
+                    ORDER BY hot_score + COALESCE(feedback_score, 0) DESC, vod_time DESC, id DESC
                     LIMIT ?
                     """,
                     (HOME_LIMIT,),
@@ -1360,6 +1509,7 @@ class TVBoxHandler(BaseHTTPRequestHandler):
                         (HOME_LIMIT,),
                     ).fetchall()
                 items = assemble_vods(conn, rows, base_url, full_routes=False)
+                sections = assemble_home_sections(conn, base_url)
             finally:
                 conn.close()
             self._send_json({
@@ -1370,6 +1520,7 @@ class TVBoxHandler(BaseHTTPRequestHandler):
                 "limit": str(len(items)),
                 "total": len(items),
                 "class": [{"type_id": i, "type_pid": 0, "type_name": n} for i, n in db.CATS],
+                "sections": sections,
                 "list": items,
             })
             return
@@ -1387,13 +1538,15 @@ class TVBoxHandler(BaseHTTPRequestHandler):
                     f"SELECT * FROM vods WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
                     (*params, PAGE_SIZE, offset),
                 ).fetchall()
+                if sort_mode in ("", "hot") and not area_filter and t in (1, 2, 3, 4, 5, 6):
+                    rows = _diversify_rows(rows)
                 override_tid = t
             else:
                 area_sql, area_params = _area_filter_sql(area_filter)
                 extra_where = f" WHERE {area_sql}" if area_sql else ""
                 total = conn.execute(f"SELECT COUNT(*) FROM vods{extra_where}", area_params).fetchone()[0]
                 rows = conn.execute(
-                    f"SELECT * FROM vods{extra_where} ORDER BY hot_score DESC, vod_time DESC, id DESC LIMIT ? OFFSET ?",
+                    f"SELECT * FROM vods{extra_where} ORDER BY {HOT_EXPR} DESC, vod_time DESC, id DESC LIMIT ? OFFSET ?",
                     (*area_params, PAGE_SIZE, offset),
                 ).fetchall()
                 override_tid = None
@@ -1654,6 +1807,7 @@ def main() -> None:
             db.sync_vods_to_title_index(conn)
             db.backfill_vod_tags(conn)
             db.backfill_core_titles(conn)
+            db.backfill_area_codes(conn)
         finally:
             conn.close()
     except Exception as e:
