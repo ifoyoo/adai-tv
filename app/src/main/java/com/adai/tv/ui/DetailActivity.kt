@@ -160,7 +160,6 @@ class DetailActivity : AppCompatActivity() {
                 currentVod = item
                 detailContentArea.visibility = View.VISIBLE
                 bindVod(item)
-                scope.launch { TvBoxApi.sendHit(site, item.id, "open") }
             } catch (e: Throwable) {
                 progress.visibility = View.GONE
                 btnPlayNow.text = "↻ 重新加载"

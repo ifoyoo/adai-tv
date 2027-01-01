@@ -308,7 +308,6 @@ def init_db() -> None:
                 vod_class    TEXT DEFAULT '',
                 core_title   TEXT DEFAULT '',
                 area_codes   TEXT DEFAULT '',
-                feedback_score REAL DEFAULT 0,
                 source_count INTEGER DEFAULT 1,
                 max_ep       INTEGER DEFAULT 1,
                 rank_score   REAL DEFAULT 0,
@@ -370,8 +369,6 @@ def init_db() -> None:
         for col in ("vod_sub", "vod_en", "vod_letter", "vod_class", "core_title", "area_codes"):
             if col not in cols:
                 conn.execute(f"ALTER TABLE vods ADD COLUMN {col} TEXT DEFAULT ''")
-        if "feedback_score" not in cols:
-            conn.execute("ALTER TABLE vods ADD COLUMN feedback_score REAL DEFAULT 0")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_cat_hot ON vods(cat_id, hot_score DESC, vod_time DESC, id DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_cat_sub ON vods(cat_id, sub_type, hot_score DESC, id DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_py_abbr ON vods(pinyin_abbr)")

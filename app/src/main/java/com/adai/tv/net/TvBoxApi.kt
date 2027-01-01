@@ -238,15 +238,6 @@ object TvBoxApi {
         }
     }
 
-    /** Anonymous popularity feedback: helps hot ranking adapt to what the user actually opens/plays. */
-    suspend fun sendHit(site: SiteConfig, vodId: String, kind: String = "open") {
-        try {
-            val params = mapOf("ac" to "hit", "id" to vodId, "kind" to kind)
-            extractJsonObject(fetchString(buildApiUrl(site.api, params)))
-        } catch (_: Throwable) {
-        }
-    }
-
     suspend fun fetchDetail(site: SiteConfig, vodId: String): VodItem? = withContext(Dispatchers.IO) {
         val url = buildApiUrl(site.api, mapOf("ac" to "detail", "ids" to vodId))
         val page = parseVodPage(extractJsonObject(fetchString(url)))

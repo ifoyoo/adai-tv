@@ -6,7 +6,6 @@ import ctypes
 import concurrent.futures
 import hashlib
 import hmac
-import html as _html
 import io
 import ipaddress
 import json
@@ -513,7 +512,7 @@ def _rank_search_candidates(
     rows = conn.execute(
         f"""
         SELECT id, vod_name, norm_title, pinyin_abbr, pinyin_full,
-               vod_actor, vod_director, source_count, hot_score, feedback_score, vod_time
+               vod_actor, vod_director, source_count, hot_score, vod_time
         FROM vods WHERE id IN ({ph})
         """,
         ids,
@@ -613,7 +612,7 @@ def _rank_search_candidates(
             tier,
             -int(r["source_count"] or 0),
             0 if norm in _classic_norm_set() else 1,
-            -(float(r["hot_score"] or 0) + float(r["feedback_score"] or 0)),
+            -float(r["hot_score"] or 0),
             len(name),
             r["vod_time"] or "",
             -int(r["id"]),
@@ -853,7 +852,7 @@ def perform_search(wd: str, pg: int, base_url: str, allow_remote: bool = True) -
         conn.close()
 
 
-HOT_EXPR = "hot_score + COALESCE(feedback_score, 0)"
+HOT_EXPR = "hot_score"
 
 CHANNEL_QUERIES = {
     10: ("cat_id = 2 AND vod_pic != ''", f"{HOT_EXPR} DESC, vod_time DESC, id DESC"),
@@ -1081,7 +1080,7 @@ def assemble_detail_with_variants(conn, req_ids: List[int], base_url: str) -> Li
                 """
                 SELECT * FROM vods
                 WHERE core_title = ? AND cat_id = ? AND id != ?
-                ORDER BY hot_score + COALESCE(feedback_score, 0) DESC, source_count DESC, id ASC LIMIT 7
+                ORDER BY hot_score DESC, source_count DESC, id ASC LIMIT 7
                 """,
                 (core, base_row["cat_id"], rid),
             ).fetchall()
@@ -1222,7 +1221,7 @@ class TVBoxHandler(BaseHTTPRequestHandler):
             elif path == "/api.php/proxy/seg":
                 self._handle_proxy_seg(q)
             elif path in ("/dashboard", "/api.php/dashboard"):
-                self._handle_dashboard()
+                self._send_error_text(404, "Not Found")
             elif path.startswith("/api.php"):
                 self._handle_vod_api(q)
             else:
@@ -1234,97 +1233,6 @@ class TVBoxHandler(BaseHTTPRequestHandler):
                 self._send_json({"code": 0, "msg": str(e)[:120], "list": []}, status=500)
             except Exception:
                 pass
-
-    def _handle_dashboard(self) -> None:
-        conn = db.connect_db()
-        try:
-            total_vods = conn.execute("SELECT COUNT(*) FROM vods").fetchone()[0]
-            total_routes = conn.execute("SELECT COUNT(*) FROM vod_sources").fetchone()[0]
-            title_index = conn.execute("SELECT COUNT(*) FROM title_index").fetchone()[0]
-            aliases = conn.execute("SELECT COUNT(*) FROM vod_aliases").fetchone()[0]
-            tags = conn.execute("SELECT COUNT(*) FROM vods WHERE feedback_score > 0").fetchone()[0]
-            logs = conn.execute("SELECT COUNT(*) FROM search_log").fetchone()[0]
-            zero = conn.execute(
-                "SELECT keyword, COUNT(*) AS n, MAX(ts) AS last_ts FROM search_log "
-                "WHERE total_hits = 0 GROUP BY keyword ORDER BY n DESC, last_ts DESC LIMIT 25"
-            ).fetchall()
-            low = conn.execute(
-                "SELECT keyword, COUNT(*) AS n, MIN(total_hits) AS min_hits, MAX(ts) AS last_ts "
-                "FROM search_log WHERE total_hits BETWEEN 1 AND 3 "
-                "GROUP BY keyword ORDER BY n DESC, last_ts DESC LIMIT 25"
-            ).fetchall()
-            recent = conn.execute(
-                "SELECT keyword, local_hits, remote_hits, total_hits, elapsed_ms, ts, cached "
-                "FROM search_log ORDER BY id DESC LIMIT 25"
-            ).fetchall()
-            health = db.get_source_health_map(conn)
-        finally:
-            conn.close()
-        now = int(time.time())
-        def esc(v):
-            return _html.escape(str(v))
-        def ts(v):
-            try:
-                return time.strftime("%m-%d %H:%M", time.localtime(int(v)))
-            except Exception:
-                return str(v)
-        zero_rows = "".join(
-            f"<tr><td>{esc(r['keyword'])}</td><td>{r['n']}</td><td>{ts(r['last_ts'])}</td></tr>" for r in zero
-        ) or "<tr><td colspan=3>暂无零结果搜索</td></tr>"
-        low_rows = "".join(
-            f"<tr><td>{esc(r['keyword'])}</td><td>{r['n']}</td><td>{r['min_hits']}</td><td>{ts(r['last_ts'])}</td></tr>"
-            for r in low
-        ) or "<tr><td colspan=4>暂无低命中搜索</td></tr>"
-        recent_rows = "".join(
-            f"<tr><td>{esc(r['keyword'])}</td><td>{r['total_hits']}</td><td>{r['local_hits']}</td>"
-            f"<td>{r['remote_hits']}</td><td>{r['elapsed_ms']} ms</td><td>{'缓存' if r['cached'] else '实时'}</td>"
-            f"<td>{ts(r['ts'])}</td></tr>" for r in recent
-        ) or "<tr><td colspan=7>暂无搜索记录</td></tr>"
-        health_rows = "".join(
-            f"<tr><td>{esc(k)}</td><td>{v.get('avg_latency_ms', 0)} ms</td><td>{v.get('fail_count', 0)}</td>"
-            f"<td>{ts(v.get('last_ok_at', 0)) if v.get('last_ok_at') else '-'}</td>"
-            f"<td>{'冷却' if v.get('cooldown_until', 0) > now else '正常'}</td></tr>"
-            for k, v in sorted(health.items())
-        ) or "<tr><td colspan=5>暂无源健康数据</td></tr>"
-        with _SEARCH_CACHE_LOCK:
-            cache_n = len(_SEARCH_CACHE)
-        body = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="refresh" content="30">
-<title>阿呆 TV 监控面板</title>
-<style>
-body{{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;background:#0e121a;color:#e5e7eb;margin:0;padding:24px}}
-h1{{color:#38bdf8;margin:0 0 16px;font-size:26px}} h2{{color:#fbbf24;font-size:18px;margin:24px 0 10px}}
-.cards{{display:flex;flex-wrap:wrap;gap:12px}} .card{{background:#181f2c;border:1px solid #263348;border-radius:14px;padding:14px 18px;min-width:150px}}
-.card .v{{font-size:28px;font-weight:700;color:#f8fafc}} .card .k{{font-size:13px;color:#94a3b8;margin-top:4px}}
-table{{border-collapse:collapse;width:100%;background:#141b27;border-radius:12px;overflow:hidden}}
-th,td{{padding:9px 12px;text-align:left;border-bottom:1px solid #222d40;font-size:14px}} th{{color:#94a3b8;font-weight:600}}
-.wrap{{overflow:auto}} .muted{{color:#94a3b8;font-size:13px;margin-top:16px}}
-</style></head><body>
-<h1>阿呆 TV 监控面板</h1>
-<div class="cards">
-<div class="card"><div class="v">{total_vods}</div><div class="k">影片总数</div></div>
-<div class="card"><div class="v">{total_routes}</div><div class="k">播放线路</div></div>
-<div class="card"><div class="v">{title_index}</div><div class="k">拼音词典标题</div></div>
-<div class="card"><div class="v">{aliases}</div><div class="k">别名/英文名</div></div>
-<div class="card"><div class="v">{logs}</div><div class="k">搜索日志</div></div>
-<div class="card"><div class="v">{cache_n}</div><div class="k">搜索缓存条目</div></div>
-<div class="card"><div class="v">{int(time.time() - START_TIME)}s</div><div class="k">运行时长</div></div>
-</div>
-<h2>零结果搜索（需要补词典/种子）</h2><div class="wrap"><table><tr><th>关键词</th><th>次数</th><th>最近</th></tr>{zero_rows}</table></div>
-<h2>低命中搜索（1-3 条）</h2><div class="wrap"><table><tr><th>关键词</th><th>次数</th><th>最少命中</th><th>最近</th></tr>{low_rows}</table></div>
-<h2>最近搜索</h2><div class="wrap"><table><tr><th>关键词</th><th>总命中</th><th>本地命中</th><th>上游入库</th><th>耗时</th><th>来源</th><th>时间</th></tr>{recent_rows}</table></div>
-<h2>上游源健康</h2><div class="wrap"><table><tr><th>源</th><th>平均延迟</th><th>失败次数</th><th>最近成功</th><th>状态</th></tr>{health_rows}</table></div>
-<div class="muted">每 30 秒自动刷新 · <a style="color:#38bdf8" href="/api.php/search_stats">search_stats JSON</a> · <a style="color:#38bdf8" href="/api.php/health">health JSON</a></div>
-</body></html>"""
-        data = body.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(data)
 
     def _handle_health(self) -> None:
         conn = db.connect_db()
@@ -1401,48 +1309,9 @@ th,td{{padding:9px 12px;text-align:left;border-bottom:1px solid #222d40;font-siz
                 self._send_json({"code": 1, "facets": facets})
             return
 
-        # 0.6 Search miss / latency log inspection
-        if ac == "search_stats":
-            conn = db.connect_db()
-            try:
-                zero = [dict(r) for r in conn.execute(
-                    "SELECT keyword, COUNT(*) AS n, MAX(ts) AS last_ts FROM search_log "
-                    "WHERE total_hits = 0 GROUP BY keyword ORDER BY n DESC, last_ts DESC LIMIT 50"
-                ).fetchall()]
-                low = [dict(r) for r in conn.execute(
-                    "SELECT keyword, COUNT(*) AS n, MIN(total_hits) AS min_hits, MAX(ts) AS last_ts "
-                    "FROM search_log WHERE total_hits BETWEEN 1 AND 3 "
-                    "GROUP BY keyword ORDER BY n DESC, last_ts DESC LIMIT 50"
-                ).fetchall()]
-                recent = [dict(r) for r in conn.execute(
-                    "SELECT keyword, local_hits, remote_hits, total_hits, elapsed_ms, ts, cached "
-                    "FROM search_log ORDER BY id DESC LIMIT 30"
-                ).fetchall()]
-                total_logs = conn.execute("SELECT COUNT(*) FROM search_log").fetchone()[0]
-            finally:
-                conn.close()
-            self._send_json({"code": 1, "total": total_logs, "zero": zero, "low": low, "recent": recent})
-            return
-
-        # 0.7 Anonymous open/play feedback used by hot ranking (no user identity stored)
-        if ac == "hit":
-            vid_raw = (q.get("id", [""])[0] or "").strip()
-            kind = (q.get("kind", ["open"])[0] or "open").strip().lower()
-            if not vid_raw.isdigit():
-                self._send_json({"code": 0, "msg": "invalid id"})
-                return
-            delta = 3.0 if kind == "play" else 1.0
-            conn = db.connect_db()
-            try:
-                with conn:
-                    cur = conn.execute(
-                        "UPDATE vods SET feedback_score = MIN(80, COALESCE(feedback_score, 0) + ?) WHERE id = ?",
-                        (delta, int(vid_raw)),
-                    )
-                ok = cur.rowcount > 0
-            finally:
-                conn.close()
-            self._send_json({"code": 1 if ok else 0})
+        # Only core TVBox-compatible actions are exposed; removed admin/stats endpoints return unsupported.
+        if ac not in ("", "list", "detail", "suggest", "facets"):
+            self._send_json({"code": 0, "msg": "unsupported", "list": []})
             return
 
         # 1. Detail by single or comma-separated batch IDs
@@ -1493,7 +1362,7 @@ th,td{{padding:9px 12px;text-align:left;border-bottom:1px solid #222d40;font-siz
                     """
                     SELECT * FROM vods
                     WHERE vod_pic != '' AND source_count >= 3
-                    ORDER BY hot_score + COALESCE(feedback_score, 0) DESC, vod_time DESC, id DESC
+                    ORDER BY hot_score DESC, vod_time DESC, id DESC
                     LIMIT ?
                     """,
                     (HOME_LIMIT,),

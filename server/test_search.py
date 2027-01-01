@@ -229,21 +229,6 @@ class SearchRegressionTest(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_feedback_increases_hot_order(self):
-        conn = db.connect_db()
-        try:
-            # 黑珊瑚 starts below 黑社会 (curated tie-break); a big feedback boost should lift it.
-            with conn:
-                conn.execute("UPDATE vods SET feedback_score = 80 WHERE vod_name = '黑珊瑚'")
-            facets = agg.compute_facets(conn, 2, "", "", "")
-            self.assertGreaterEqual(facets["total"], 4)
-            row = conn.execute(
-                f"SELECT vod_name FROM vods WHERE cat_id = 2 ORDER BY {agg.HOT_EXPR} DESC LIMIT 1"
-            ).fetchone()
-            self.assertEqual(row["vod_name"], "黑珊瑚")
-        finally:
-            conn.close()
-
     def test_diversity_interleaves_regions(self):
         conn = db.connect_db()
         try:

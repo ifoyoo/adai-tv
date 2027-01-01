@@ -51,7 +51,7 @@
 └── scripts/   # 打包与发布脚本
 ```
 
-服务端默认部署目录：代码 `/srv/apps/tvbox`、运行数据 `/srv/data/tvbox`、静态 APK `/srv/www/adai-tv.apk`、备份 `/srv/backups/tvbox`；可用环境变量 `TVBOX_APP_DIR` / `TVBOX_DATA_DIR` 覆盖。systemd unit 模板见 `server/systemd/`，监控面板为 `http://<server>/api.php/dashboard`（本机 `:8080/dashboard` 也可直接访问）。
+服务端默认部署目录：代码 `/srv/apps/tvbox`、运行数据 `/srv/data/tvbox`、静态 APK `/srv/www/adai-tv.apk`、备份 `/srv/backups/tvbox`；可用环境变量 `TVBOX_APP_DIR` / `TVBOX_DATA_DIR` 覆盖。systemd unit 模板见 `server/systemd/`。
 
 ## 快速构建
 

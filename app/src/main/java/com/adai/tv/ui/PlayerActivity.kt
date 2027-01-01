@@ -26,12 +26,6 @@ import com.adai.tv.data.HistoryEntry
 import com.adai.tv.data.VodItem
 import com.adai.tv.net.M3u8AdFilter
 import com.adai.tv.net.PosterLoader
-import com.adai.tv.net.TvBoxApi
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -42,7 +36,6 @@ class PlayerActivity : AppCompatActivity() {
         super.attachBaseContext(UiScale.wrap(newBase))
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private lateinit var playerView: PlayerView
     private lateinit var centerStatusBox: View
@@ -142,12 +135,6 @@ class PlayerActivity : AppCompatActivity() {
             finish()
             return
         }
-        val startedVod = vod!!
-        val hitSite = AdaiApp.instance.currentConfig?.sites?.firstOrNull { it.key == siteKey }
-            ?: AdaiApp.instance.activeSite()
-        if (hitSite != null) {
-            scope.launch { TvBoxApi.sendHit(hitSite, startedVod.id, "play") }
-        }
 
         val store = AdaiApp.instance.store
         preferSwDecode = store.preferSoftwareDecode
@@ -193,7 +180,6 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        scope.cancel()
         cancelAutoNext()
         M3u8AdFilter.onAdsFiltered = null
         handler.removeCallbacksAndMessages(null)

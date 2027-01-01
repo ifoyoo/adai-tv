@@ -1,22 +1,26 @@
 # Changelog
 
+## v1.8.1
+
+- Keep the project lean for old TV boxes: remove the non-core monitoring dashboard, public `search_stats` endpoint and anonymous open/play scoring (`ac=hit` / `feedback_score`); hot ranking uses content signals only again.
+- Keep core improvements: mainstream home rows, region normalization, real `vod_class` tags + manual overrides, region-diverse "全部" ordering, UI font scale, player auto-next countdown, watched episode markers, internal `search_log` and weekly title-index refresh timer.
+
 ## v1.8.0
 
 - Redesign Home into mainstream TV layout: "热门推荐" hero row plus horizontal rows for 电影热榜 / 热播剧 / 动漫精选 / 少儿动画 / 纪录片 / 综艺; server `ac=list` now returns `sections`.
 - Region normalization: new `area_codes` column with fallback from source category hints (国漫/日漫 etc.), used by area filters and facet counts.
 - Type tags now consume real upstream `vod_class`; add manual override file `server/tag_overrides.json` to fix mis-tagged titles.
 - "全部" hot lists diversify regions within each page so anime/movies are not dominated by a single region.
-- Anonymous open/play feedback (`ac=hit`) boosts popular titles; client sends open from Detail and play from Player.
-- New monitoring dashboard at `/api.php/dashboard` (or local `:8080/dashboard`) with DB stats, zero/low-hit searches, recent searches and source health; add weekly full title-index refresh timer and systemd unit files under `server/systemd/`.
+- Add weekly full title-index refresh timer and systemd unit files under `server/systemd/`.
 - Settings adds UI font scale 标准 / 大 / 特大; Player adds 5-second auto-next countdown with cancel; Detail marks watched episodes (✓ / ▶).
-- Server regression tests expanded to 14 cases.
+- Server regression tests expanded to 13 cases.
 
 ## v1.7.0
 
 - Search accuracy: store upstream aliases (`vod_sub`), English titles (`vod_en`), `vod_class` and normalize traditional Chinese; search matches aliases/English/pinyin aliases (e.g. `龙城岁月`, `Election`, `lcsy` → 《黑社会》).
 - Group dub/edition variants (粤语版/国语版/普通话版...) into one search result; detail page merges variant routes and shows version labels (e.g. 粤语版·线路).
 - Instant two-phase search: local SQLite results render immediately while upstream fan-out fills in asynchronously; cancel stale OkHttp calls on new input.
-- Filter sheet now shows counts per 类型/地区/年份 and hides empty options (`ac=facets`); search misses/latency are logged (`search_log`, `ac=search_stats`).
+- Filter sheet now shows counts per 类型/地区/年份 and hides empty options (`ac=facets`); search misses/latency are logged internally (`search_log`).
 - Add 10 server search/filter regression tests and run them in CI; add `server/requirements.txt`.
 
 ## v1.6.0
