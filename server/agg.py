@@ -12,6 +12,7 @@ import json
 import math
 import os
 import re
+import requests
 import signal
 import socket
 import sys
@@ -34,7 +35,14 @@ HOME_LIMIT = max(12, min(36, int(os.environ.get("TVBOX_HOME_LIMIT", "24"))))
 PROXY_IMG = os.environ.get("PROXY_IMG", "1") == "1"
 # off | fallback | proxy_first | all
 PROXY_PLAY_MODE = os.environ.get("PROXY_PLAY_MODE", "fallback").strip().lower()
-MAX_DETAIL_ROUTES = max(2, min(12, int(os.environ.get("TVBOX_MAX_ROUTES", "6"))))
+MAX_DETAIL_ROUTES = max(2, min(12, int(os.environ.get("TVBOX_MAX_ROUTES", "10"))))
+LINE_PROBE_TTL_OK = int(os.environ.get("TVBOX_LINE_PROBE_TTL", str(6 * 3600)))
+LINE_PROBE_TTL_FAIL = int(os.environ.get("TVBOX_LINE_PROBE_TTL_FAIL", str(30 * 60)))
+LINE_PROBE_WAIT_SEC = float(os.environ.get("TVBOX_LINE_PROBE_WAIT", "0.9"))
+PROBE_ENABLED = os.environ.get("TVBOX_LINE_PROBE", "1") != "0"
+PROBE_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+_PROBE_LOCK = threading.Lock()
+_PROBE_INFLIGHT = set()
 MAX_IMG_BYTES = 8 * 1024 * 1024
 POSTER_MAX_W = int(os.environ.get("TVBOX_POSTER_MAX_W", "260"))
 POSTER_MAX_H = int(os.environ.get("TVBOX_POSTER_MAX_H", "390"))
@@ -216,12 +224,334 @@ def first_episode_url(play_url: str) -> str:
     return first.strip()
 
 
+def _url_hash(url: str) -> str:
+    return hashlib.sha1(str(url or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _quality_label_from_height(h: int):
+    if not h or h <= 0:
+        return ""
+    if h >= 2000:
+        return "4K"
+    if h >= 1000:
+        return "1080P"
+    if h >= 700:
+        return "720P"
+    if h >= 480:
+        return "480P"
+    return "标清"
+
+
+def _quality_rank_from_label(label: str) -> int:
+    q = (label or "").upper()
+    if q in ("1080P", "1080"):
+        return 5
+    if q in ("4K", "2160P", "2160"):
+        return 4  # 4K/HEVC is risky on old Android 5.1 boxes; below 1080P
+    if q in ("720P", "720", "HD", "高清"):
+        return 3
+    if q in ("480P", "480", "标清", "SD"):
+        return 2
+    return 1 if q else 0
+
+
+def _quality_hint_from_url(url: str):
+    path = urllib.parse.urlsplit(str(url or "")).path.lower()
+    for key, label, h in (
+        ("2160", "4K", 2160), ("4k", "4K", 2160),
+        ("1080", "1080P", 1080), ("超清", "1080P", 1080),
+        ("720", "720P", 720), ("高清", "720P", 720), ("/hd/", "720P", 720),
+        ("480", "480P", 480), ("标清", "标清", 480),
+    ):
+        if key in path:
+            return label, h
+    return "", 0
+
+
+def _parse_hls_master(text: str, base_url: str):
+    """Return ((w,h,bandwidth), variant_url) for highest-quality variant in a master playlist."""
+    variants = []
+    pending = None
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-STREAM-INF"):
+            m = re.search(r"RESOLUTION=(\d+)x(\d+)", line)
+            w = int(m.group(1)) if m else 0
+            h = int(m.group(2)) if m else 0
+            mb = re.search(r"BANDWIDTH=(\d+)", line)
+            bw = int(mb.group(1)) if mb else 0
+            pending = (w, h, bw)
+            continue
+        if pending is not None and not line.startswith("#"):
+            variants.append((pending, urllib.parse.urljoin(base_url, line)))
+            pending = None
+    if not variants:
+        return None
+    best = max(variants, key=lambda x: (x[0][1], x[0][2]))
+    return best[0], best[1]
+
+
+def _quality_rank_from_probe(probe) -> int:
+    if not probe:
+        return 0
+    q = probe["quality"] if "quality" in probe.keys() else ""
+    h = probe["height"] if "height" in probe.keys() else 0
+    if h:
+        return _quality_rank_from_label(_quality_label_from_height(h))
+    return _quality_rank_from_label(q or "")
+
+
+def _probe_fresh(row, url_hash: str, now: int) -> bool:
+    if not row or row["url_hash"] != url_hash:
+        return False
+    ttl = LINE_PROBE_TTL_OK if row["playable"] else LINE_PROBE_TTL_FAIL
+    return now - int(row["probed_at"] or 0) < ttl
+
+
+def _load_line_probes(conn, vod_id: int):
+    try:
+        return {
+            r["source_key"]: r
+            for r in conn.execute("SELECT * FROM line_probes WHERE vod_id = ?", (vod_id,)).fetchall()
+        }
+    except Exception:
+        return {}
+
+
+def _probe_route(vod_id: int, source_key: str, url: str) -> Dict:
+    """Probe HLS/media line: parse resolution + bandwidth, measure TTFB and first-segment speed."""
+    t0 = time.monotonic()
+    result = {
+        "vod_id": vod_id, "source_key": source_key, "url_hash": _url_hash(url),
+        "status": "error", "playable": 0, "width": 0, "height": 0, "bandwidth": 0,
+        "quality": "", "ttfb_ms": 0, "speed_kb_s": 0, "is_master": 0,
+        "probed_at": int(time.time()),
+    }
+    session = None
+    try:
+        session = db.make_http_session(pool_size=2)
+        parsed = urllib.parse.urlsplit(url)
+        headers = {
+            "User-Agent": db.USER_AGENT,
+            "Accept": "*/*",
+            "Referer": f"{parsed.scheme}://{parsed.netloc}/",
+        }
+        is_hls = ".m3u8" in parsed.path.lower() or "m3u8" in url.lower()
+        if is_hls:
+            r = session.get(url, headers=headers, timeout=(2.5, 4.0), allow_redirects=True, verify=False)
+            if r.status_code != 200:
+                result["status"] = f"http_{r.status_code}"
+            else:
+                text = r.text[:300000]
+                final_url = r.url
+                if "#EXTM3U" not in text[:200]:
+                    result["status"] = "bad_playlist"
+                else:
+                    best = _parse_hls_master(text, final_url)
+                    playlist_text = text
+                    playlist_url = final_url
+                    if best:
+                        result["is_master"] = 1
+                        (w, h, bw), variant_url = best
+                        result["width"], result["height"], result["bandwidth"] = w, h, bw
+                        rv = session.get(variant_url, headers=headers, timeout=(2.5, 4.0), allow_redirects=True, verify=False)
+                        if rv.status_code != 200:
+                            result["status"] = f"variant_http_{rv.status_code}"
+                            playlist_text = ""
+                        else:
+                            playlist_text = rv.text[:500000]
+                            playlist_url = rv.url
+                    seg_url = None
+                    for line in playlist_text.splitlines():
+                        line = line.strip()
+                        if not line or line.startswith("#"):
+                            continue
+                        seg_url = urllib.parse.urljoin(playlist_url, line)
+                        break
+                    if result["status"] == "error":
+                        if not seg_url:
+                            result["status"] = "no_segment"
+                        else:
+                            seg_start = time.monotonic()
+                            sg = session.get(seg_url, headers=headers, timeout=(2.5, 4.0), allow_redirects=True, verify=False, stream=True)
+                            if sg.status_code not in (200, 206):
+                                result["status"] = f"seg_http_{sg.status_code}"
+                                sg.close()
+                            else:
+                                first_t = None
+                                got = 0
+                                try:
+                                    for chunk in sg.iter_content(16384):
+                                        if not chunk:
+                                            continue
+                                        if first_t is None:
+                                            first_t = time.monotonic()
+                                            result["ttfb_ms"] = int((first_t - t0) * 1000)
+                                        got += len(chunk)
+                                        if got >= 262144 or (time.monotonic() - first_t) > 1.5:
+                                            break
+                                finally:
+                                    sg.close()
+                                if got < 2048 or first_t is None:
+                                    result["status"] = "empty_segment"
+                                else:
+                                    elapsed = max(time.monotonic() - seg_start, 0.05)
+                                    result["speed_kb_s"] = int((got / 1024.0) / elapsed)
+                                    result["playable"] = 1
+                                    result["status"] = "ok"
+        else:
+            r = session.get(url, headers={**headers, "Range": "bytes=0-262143"}, timeout=(2.5, 4.0),
+                            allow_redirects=True, verify=False, stream=True)
+            if r.status_code not in (200, 206):
+                result["status"] = f"http_{r.status_code}"
+                r.close()
+            else:
+                first_t = None
+                got = 0
+                seg_start = time.monotonic()
+                try:
+                    for chunk in r.iter_content(16384):
+                        if not chunk:
+                            continue
+                        if first_t is None:
+                            first_t = time.monotonic()
+                            result["ttfb_ms"] = int((first_t - t0) * 1000)
+                        got += len(chunk)
+                        if got >= 262144 or (time.monotonic() - first_t) > 1.5:
+                            break
+                finally:
+                    r.close()
+                if got < 2048 or first_t is None:
+                    result["status"] = "empty_stream"
+                else:
+                    result["speed_kb_s"] = int((got / 1024.0) / max(time.monotonic() - seg_start, 0.05))
+                    result["playable"] = 1
+                    result["status"] = "ok"
+    except requests.exceptions.Timeout:
+        result["status"] = "timeout"
+    except requests.exceptions.RequestException:
+        result["status"] = "connect_error"
+    except Exception:
+        result["status"] = "error"
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+    if result["height"]:
+        result["quality"] = _quality_label_from_height(result["height"])
+    if not result["quality"]:
+        q, h = _quality_hint_from_url(url)
+        result["quality"] = q
+        if h:
+            result["height"] = h
+    result["probed_at"] = int(time.time())
+    return result
+
+
+def _save_line_probe(probe: Dict) -> None:
+    try:
+        conn = db.connect_db()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO line_probes
+                        (vod_id, source_key, url_hash, status, playable, width, height, bandwidth,
+                         quality, ttfb_ms, speed_kb_s, is_master, probed_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(vod_id, source_key) DO UPDATE SET
+                        url_hash = excluded.url_hash, status = excluded.status, playable = excluded.playable,
+                        width = excluded.width, height = excluded.height, bandwidth = excluded.bandwidth,
+                        quality = excluded.quality, ttfb_ms = excluded.ttfb_ms, speed_kb_s = excluded.speed_kb_s,
+                        is_master = excluded.is_master, probed_at = excluded.probed_at
+                    """,
+                    (
+                        probe["vod_id"], probe["source_key"], probe["url_hash"], probe["status"],
+                        probe["playable"], probe["width"], probe["height"], probe["bandwidth"],
+                        probe["quality"], probe["ttfb_ms"], probe["speed_kb_s"], probe["is_master"], probe["probed_at"],
+                    ),
+                )
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+def _schedule_line_probe(vod_id: int, source_key: str, url: str):
+    if not PROBE_ENABLED:
+        return None
+    key = (vod_id, source_key, _url_hash(url))
+    with _PROBE_LOCK:
+        if key in _PROBE_INFLIGHT:
+            return None
+        _PROBE_INFLIGHT.add(key)
+
+    def run():
+        try:
+            probe = _probe_route(vod_id, source_key, url)
+            _save_line_probe(probe)
+        except Exception:
+            pass
+        finally:
+            with _PROBE_LOCK:
+                _PROBE_INFLIGHT.discard(key)
+
+    return PROBE_POOL.submit(run)
+
+
+def _route_display_name(base_name: str, probe) -> str:
+    parts = [base_name]
+    if probe:
+        q = probe["quality"] if "quality" in probe.keys() else ""
+        if q:
+            parts.append(q)
+        if probe["playable"]:
+            ttfb = int(probe["ttfb_ms"] or 0)
+            spd = int(probe["speed_kb_s"] or 0)
+            if ttfb and ttfb <= 2200 and spd >= 180:
+                parts.append("快速")
+            elif (ttfb and ttfb >= 3000) or (spd and spd < 120):
+                parts.append("偏慢")
+        else:
+            parts.append("异常")
+    return "·".join(parts)
+
+
+def _route_entry_sort_key(entry, health_map, now: int, max_ep: int):
+    sr = entry["sr"]
+    probe = entry["probe"]
+    h = health_map.get(sr["source_key"], {})
+    cooled = 1 if h.get("cooldown_until", 0) > now else 0
+    state = entry["state"]  # 1 ok, 0 unknown, -1 failed
+    if entry["kind"] == "proxy":
+        status = 0 if state == -1 else (3 if state == 0 else 6)
+    else:
+        status = 0 if state == 1 else (2 if state == 0 else 4)
+    qrank = _quality_rank_from_probe(probe)
+    if qrank == 0 and not probe:
+        qhint = _quality_hint_from_url(sr["vod_play_url"])
+        qrank = _quality_rank_from_label(qhint[0])
+    ttfb = int(probe["ttfb_ms"] or 0) if (probe and probe["playable"]) else 9999
+    speed = int(probe["speed_kb_s"] or 0) if (probe and probe["playable"]) else 0
+    ep = sr["episode_count"] or 1
+    ep_bucket = 0 if ep >= max_ep * 0.8 else 1
+    return (
+        cooled, status, -qrank, ttfb, -speed, ep_bucket, -ep,
+        sr["source_priority"], h.get("avg_latency_ms", 1000),
+    )
+
+
 def assemble_vods(
     conn,
     vod_rows: List,
     base_url: str,
     full_routes: bool = True,
     override_type_id: Optional[int] = None,
+    probe_wait_sec: float = 0.0,
 ) -> List[Dict]:
     if not vod_rows:
         return []
@@ -257,64 +587,112 @@ def assemble_vods(
             continue
 
         max_ep = max((sr["episode_count"] or 1) for sr in routes)
-
-        def sort_key(sr):
-            h = health_map.get(sr["source_key"], {})
-            cooled = 1 if h.get("cooldown_until", 0) > now else 0
-            ep = sr["episode_count"] or 1
-            ep_bucket = 0 if ep >= max_ep * 0.8 else 1
-            return (cooled, ep_bucket, -ep, sr["source_priority"], h.get("avg_latency_ms", 1000))
-
-        routes.sort(key=sort_key)
-
-        dedup_routes = []
-        seen_first_urls = set()
-        limit = MAX_DETAIL_ROUTES if full_routes else 1
-        for sr in routes:
-            if full_routes:
-                fu = first_episode_url(sr["vod_play_url"])
-                if fu in seen_first_urls:
-                    continue
-                seen_first_urls.add(fu)
-            dedup_routes.append(sr)
-            if len(dedup_routes) >= limit:
-                break
-
         play_froms: List[str] = []
         play_urls: List[str] = []
 
-        if full_routes and PROXY_PLAY_MODE == "all":
-            for sr in dedup_routes:
-                play_froms.append(sr["vod_play_from"])
-                play_urls.append(rewrite_play_block_to_proxy(sr["vod_play_url"], base_url))
-        elif full_routes and PROXY_PLAY_MODE in ("proxy_first", "fallback"):
-            https_routes = [sr for sr in dedup_routes if "https://" in sr["vod_play_url"]]
-            preferred_relay = [sr for sr in https_routes if sr["source_key"] in relay_ok_keys]
-            other_relay = [sr for sr in https_routes if sr["source_key"] not in relay_ok_keys]
-            relay_picks = (preferred_relay + other_relay)[:2]
-
-            if PROXY_PLAY_MODE == "proxy_first":
-                for sr in relay_picks:
-                    play_froms.append(f"中转-{sr['vod_play_from']}")
-                    play_urls.append(rewrite_play_block_to_proxy(sr["vod_play_url"], base_url))
-                for sr in dedup_routes:
-                    play_froms.append(sr["vod_play_from"])
-                    play_urls.append(sr["vod_play_url"])
-            else:
-                for sr in dedup_routes:
-                    play_froms.append(sr["vod_play_from"])
-                    play_urls.append(sr["vod_play_url"])
-                for sr in relay_picks:
-                    play_froms.append(f"中转-{sr['vod_play_from']}")
-                    play_urls.append(rewrite_play_block_to_proxy(sr["vod_play_url"], base_url))
+        if not full_routes:
+            def list_sort_key(sr):
+                h = health_map.get(sr["source_key"], {})
+                cooled = 1 if h.get("cooldown_until", 0) > now else 0
+                ep = sr["episode_count"] or 1
+                ep_bucket = 0 if ep >= max_ep * 0.8 else 1
+                return (cooled, ep_bucket, -ep, sr["source_priority"], h.get("avg_latency_ms", 1000))
+            routes.sort(key=list_sort_key)
+            chosen_sr = routes[0]
+            play_froms.append(chosen_sr["vod_play_from"])
+            dedup_routes = [chosen_sr]
         else:
-            for sr in dedup_routes:
-                play_froms.append(sr["vod_play_from"])
-                if full_routes:
-                    play_urls.append(sr["vod_play_url"])
+            # 1. Load cached probes and schedule background refresh for stale/missing routes.
+            existing = _load_line_probes(conn, vid)
+            probe_map = {}
+            pending_futs = []
+            now_ts = int(time.time())
+            for sr in routes:
+                fu = first_episode_url(sr["vod_play_url"])
+                if not fu or not fu.startswith("http"):
+                    continue
+                uh = _url_hash(fu)
+                row = existing.get(sr["source_key"])
+                if row and row["url_hash"] == uh:
+                    probe_map[sr["source_key"]] = row
+                if not row or not _probe_fresh(row, uh, now_ts):
+                    fut = _schedule_line_probe(vid, sr["source_key"], fu)
+                    if fut is not None:
+                        pending_futs.append(fut)
+            if pending_futs and probe_wait_sec > 0:
+                concurrent.futures.wait(pending_futs, timeout=probe_wait_sec)
+                fresh = _load_line_probes(conn, vid)
+                for sr in routes:
+                    fu = first_episode_url(sr["vod_play_url"])
+                    row = fresh.get(sr["source_key"])
+                    if row and row["url_hash"] == _url_hash(fu):
+                        probe_map[sr["source_key"]] = row
 
-        tid = override_type_id if override_type_id else r["cat_id"]
+            # 2. Build direct + relay candidates and rank by availability > quality > speed.
+            entries = []
+            for sr in routes:
+                fu = first_episode_url(sr["vod_play_url"])
+                if not fu or not fu.startswith("http"):
+                    continue
+                uh = _url_hash(fu)
+                probe = probe_map.get(sr["source_key"])
+                if probe and probe["url_hash"] != uh:
+                    probe = None
+                state = 0 if probe is None else (1 if probe["playable"] else -1)
+                relay_possible = ("https://" in sr["vod_play_url"]) and (sr["source_key"] in relay_ok_keys)
+                if PROXY_PLAY_MODE == "off":
+                    entries.append({"kind": "direct", "sr": sr, "probe": probe, "state": state, "url": fu})
+                elif PROXY_PLAY_MODE == "all":
+                    if relay_possible:
+                        entries.append({"kind": "proxy", "sr": sr, "probe": probe, "state": state, "url": fu})
+                    else:
+                        entries.append({"kind": "direct", "sr": sr, "probe": probe, "state": state, "url": fu})
+                else:
+                    entries.append({"kind": "direct", "sr": sr, "probe": probe, "state": state, "url": fu})
+                    if relay_possible and state != 1:
+                        entries.append({"kind": "proxy", "sr": sr, "probe": probe, "state": state, "url": fu})
+            # Add a small relay fallback even when direct probes are OK.
+            if PROXY_PLAY_MODE in ("fallback", "proxy_first"):
+                relay_ok_fallback = 0
+                for sr in routes:
+                    if relay_ok_fallback >= 2:
+                        break
+                    if "https://" not in sr["vod_play_url"] or sr["source_key"] not in relay_ok_keys:
+                        continue
+                    fu = first_episode_url(sr["vod_play_url"])
+                    probe = probe_map.get(sr["source_key"])
+                    if probe and probe["url_hash"] != _url_hash(fu):
+                        probe = None
+                    if probe and probe["playable"]:
+                        entries.append({"kind": "proxy", "sr": sr, "probe": probe, "state": 1, "url": fu})
+                        relay_ok_fallback += 1
+
+            entries.sort(key=lambda e: _route_entry_sort_key(e, health_map, now, max_ep))
+            chosen_entries = []
+            seen_direct_urls = set()
+            for e in entries:
+                if e["kind"] == "direct":
+                    if e["url"] in seen_direct_urls:
+                        continue
+                    seen_direct_urls.add(e["url"])
+                chosen_entries.append(e)
+                if len(chosen_entries) >= MAX_DETAIL_ROUTES:
+                    break
+
+            for e in chosen_entries:
+                sr = e["sr"]
+                base_name = sr["vod_play_from"] or sr["source_name"]
+                if e["kind"] == "proxy":
+                    disp = e["probe"] if (e["probe"] and e["probe"]["playable"]) else None
+                    play_froms.append(_route_display_name("中转-" + base_name, disp))
+                    play_urls.append(rewrite_play_block_to_proxy(sr["vod_play_url"], base_url))
+                else:
+                    play_froms.append(_route_display_name(base_name, e["probe"]))
+                    play_urls.append(sr["vod_play_url"])
+            dedup_routes = [e["sr"] for e in chosen_entries] or routes
+
         remarks = r["vod_remarks"] or (dedup_routes[0]["vod_remarks"] if dedup_routes else "")
+        tid = override_type_id if override_type_id else r["cat_id"]
         if full_routes:
             items.append({
                 "vod_id": int(vid),
@@ -1086,8 +1464,9 @@ def assemble_detail_with_variants(conn, req_ids: List[int], base_url: str) -> Li
             ).fetchall()
             rows.extend(variants)
         pairs = []
-        for row in rows:
-            its = assemble_vods(conn, [row], base_url, full_routes=True)
+        for idx, row in enumerate(rows):
+            wait = LINE_PROBE_WAIT_SEC if idx == 0 else 0.0
+            its = assemble_vods(conn, [row], base_url, full_routes=True, probe_wait_sec=wait)
             if its:
                 pairs.append((row, its[0]))
         if not pairs:

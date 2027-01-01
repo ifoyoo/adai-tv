@@ -419,6 +419,23 @@ def init_db() -> None:
                 cached      INTEGER DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_search_log_ts ON search_log(ts);
+            CREATE TABLE IF NOT EXISTS line_probes (
+                vod_id      INTEGER NOT NULL,
+                source_key  TEXT NOT NULL,
+                url_hash    TEXT NOT NULL DEFAULT '',
+                status      TEXT NOT NULL DEFAULT 'unknown',
+                playable    INTEGER NOT NULL DEFAULT 0,
+                width       INTEGER DEFAULT 0,
+                height      INTEGER DEFAULT 0,
+                bandwidth   INTEGER DEFAULT 0,
+                quality     TEXT DEFAULT '',
+                ttfb_ms     INTEGER DEFAULT 0,
+                speed_kb_s  INTEGER DEFAULT 0,
+                is_master   INTEGER DEFAULT 0,
+                probed_at   INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (vod_id, source_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_line_probes_vod ON line_probes(vod_id);
             """
         )
         conn.commit()

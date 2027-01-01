@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.9.0
+
+- Resource quality & speed optimization (P0): server now probes playback lines (HLS master `RESOLUTION`/`BANDWIDTH`, TTFB, first-segment speed) into cached `line_probes`; route ordering prefers verified-playable > higher quality (1080P > 4K-on-old-box > 720P) > faster TTFB/speed; failed direct lines promote their relay route; detail routes show quality/speed labels (e.g. `魔都·720P·偏慢`, `红牛·快速`, `中转-聚量`); `TVBOX_MAX_ROUTES` raised from 6 to 10.
+- Add 3 line-probe/quality regression tests (server suite now 16 tests).
+
 ## v1.8.3
 
 - Unified core copywriting across the app: consistent terms for 播放线路 / 选集 / 跳过片头 / 站点 / 订阅地址 / 界面字号, friendlier empty/error/loading states, no raw exception messages on TV, cleaner pagination labels and filter facet counts with `(数量)`.

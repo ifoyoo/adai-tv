@@ -16,6 +16,7 @@ os.environ.update({
     "TVBOX_SECRET_PATH": os.path.join(_TMP, "data", "secret.key"),
     "TVBOX_IMG_CACHE_DIR": os.path.join(_TMP, "data", "img"),
     "TVBOX_SOURCES_PATH": os.path.join(_TMP, "sources.json"),
+    "TVBOX_LINE_PROBE": "0",
 })
 with open(os.path.join(_TMP, "sources.json"), "w", encoding="utf-8") as _f:
     _f.write("[]")
@@ -56,7 +57,7 @@ class SearchRegressionTest(unittest.TestCase):
     def setUp(self):
         conn = db.connect_db()
         with conn:
-            for table in ("vod_sources", "vod_tags", "vod_aliases", "vods", "title_index", "search_log"):
+            for table in ("vod_sources", "vod_tags", "vod_aliases", "vods", "title_index", "search_log", "line_probes"):
                 conn.execute(f"DELETE FROM {table}")
         agg._SEARCH_CACHE.clear()
         agg._SEARCH_CACHE_EPOCH += 1
@@ -242,6 +243,69 @@ class SearchRegressionTest(unittest.TestCase):
                 self.assertNotEqual(out[0]["area_codes"], out[1]["area_codes"])
         finally:
             conn.close()
+
+    def test_hls_quality_parsing(self):
+        master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=2000000,RESOLUTION=1920x848\n"
+            "720.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n"
+            "1080.m3u8\n"
+        )
+        best = agg._parse_hls_master(master, "http://example.invalid/a/master.m3u8")
+        self.assertIsNotNone(best)
+        (w, h, bw), variant = best
+        self.assertEqual((w, h, bw), (1920, 1080, 5000000))
+        self.assertEqual(variant, "http://example.invalid/a/1080.m3u8")
+        self.assertEqual(agg._quality_label_from_height(848), "720P")
+        self.assertEqual(agg._quality_label_from_height(1080), "1080P")
+        self.assertEqual(agg._quality_label_from_height(2160), "4K")
+        self.assertEqual(agg._quality_hint_from_url("https://x/video/foo/HD/index.m3u8")[0], "720P")
+
+    def test_route_sort_prefers_verified_hd_and_fast(self):
+        def sr(key, prio=100):
+            return {
+                "source_key": key, "vod_play_url": "正片$https://example.invalid/a.m3u8",
+                "episode_count": 1, "source_priority": prio, "source_name": key, "vod_play_from": key,
+            }
+        now = int(__import__("time").time())
+        def probe(playable, quality, height, ttfb, speed):
+            return {"playable": playable, "quality": quality, "height": height, "ttfb_ms": ttfb,
+                    "speed_kb_s": speed, "url_hash": ""}
+        entries = [
+            {"kind": "direct", "sr": sr("slow720"), "probe": probe(1, "720P", 720, 2500, 200), "state": 1},
+            {"kind": "direct", "sr": sr("fast1080"), "probe": probe(1, "1080P", 1080, 500, 900), "state": 1},
+            {"kind": "direct", "sr": sr("dead"), "probe": probe(0, "", 0, 0, 0), "state": -1},
+            {"kind": "proxy", "sr": sr("dead"), "probe": probe(0, "", 0, 0, 0), "state": -1},
+        ]
+        ordered = sorted(entries, key=lambda e: agg._route_entry_sort_key(e, {}, now, 1))
+        self.assertEqual(ordered[0]["sr"]["source_key"], "fast1080")
+        proxy_pos = next(i for i, e in enumerate(ordered) if e["kind"] == "proxy")
+        direct_dead_pos = next(
+            i for i, e in enumerate(ordered) if e["kind"] == "direct" and e["sr"]["source_key"] == "dead"
+        )
+        self.assertLess(proxy_pos, direct_dead_pos)
+        self.assertEqual(ordered[-1]["sr"]["source_key"], "dead")
+        self.assertEqual(ordered[-1]["kind"], "direct")
+
+    def test_detail_routes_show_quality_and_speed_labels(self):
+        res = self._search("黑社会")
+        rep_id = int(res["list"][0]["vod_id"])
+        conn = db.connect_db()
+        try:
+            row = conn.execute("SELECT * FROM vod_sources WHERE vod_id = ? LIMIT 1", (rep_id,)).fetchone()
+            url = agg.first_episode_url(row["vod_play_url"])
+            with conn:
+                conn.execute(
+                    "INSERT INTO line_probes (vod_id, source_key, url_hash, status, playable, width, height, bandwidth, quality, ttfb_ms, speed_kb_s, is_master, probed_at) "
+                    "VALUES (?, ?, ?, 'ok', 1, 1920, 1080, 3000000, '1080P', 600, 800, 1, ?)",
+                    (rep_id, row["source_key"], agg._url_hash(url), int(__import__("time").time())),
+                )
+            items = agg.assemble_detail_with_variants(conn, [rep_id], "http://test")
+        finally:
+            conn.close()
+        froms = items[0]["vod_play_from"].split("$$$")
+        self.assertTrue(any("1080P" in f and "快速" in f for f in froms), froms)
 
     def test_search_log_records_zero_results(self):
         res = self._search("zzzznotfound", allow_remote=True)
