@@ -18,8 +18,8 @@ android {
         applicationId = "com.adai.tv"
         minSdk = 21
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.2.1"
+        versionCode = 6
+        versionName = "1.3.0"
         multiDexEnabled = true
         val rawDefaultUrl = signingProps.getProperty("defaultConfigUrl")
             ?: System.getenv("ADAI_DEFAULT_CONFIG_URL")

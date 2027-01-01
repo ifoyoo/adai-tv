@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.3.0
+
+- Upgrade category and search browsing to **controlled waterfall scrolling**: automatic background prefetch 2 rows ahead with incremental `notifyItemRangeInserted` (zero D-pad focus jump), capped at 10-page (~240-item) memory-safe windows with one-click continue / back-to-top actions.
+- Press `BACK` once while scrolled down in the poster grid to jump smoothly back to top and channel tabs.
+
 ## v1.2.1
 
 - Unify branding to **阿呆 TV** and externalize personal subscription/deploy defaults via `signing.properties` (`BuildConfig.DEFAULT_CONFIG_URL`).

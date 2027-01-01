@@ -26,6 +26,11 @@ import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        private const val MAX_WINDOW_PAGES = 10
+        private const val PREFETCH_THRESHOLD = 12
+    }
+
     private data class PrimaryChannel(
         val label: String,
         val defaultCatId: Int,
@@ -34,6 +39,7 @@ class MainActivity : AppCompatActivity() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var loadJob: Job? = null
+    private var loadMoreJob: Job? = null
 
     private lateinit var tvAppTitle: TextView
     private lateinit var btnSite: TextView
@@ -60,9 +66,12 @@ class MainActivity : AppCompatActivity() {
     private val lastSubPosByPrimary = HashMap<Int, Int>()
     private var currentPrimaryPos: Int = 0
     private var currentCatId: Int = 0 // 0 = Home recommendations
+    private var windowStartPage: Int = 1
     private var currentPage: Int = 1
     private var totalPages: Int = 1
     private var totalItems: Int = 0
+    private var isLoadingMore: Boolean = false
+    private var loadMoreFailed: Boolean = false
     private var lastLoadedConfigUrl: String = ""
     private var lastLoadedSiteKey: String = ""
     private var lastBackPressMs: Long = 0L
@@ -113,12 +122,19 @@ class MainActivity : AppCompatActivity() {
         btnSite.setOnClickListener { cycleSite() }
 
         btnPrevPage.setOnClickListener {
-            if (currentCatId != 0 && currentPage > 1) {
-                loadPage(currentCatId, currentPage - 1, focusGridTop = true)
+            if (currentCatId != 0 && windowStartPage > 1) {
+                loadPage(currentCatId, 1, focusGridTop = true)
+            } else {
+                scrollToGridTop(focusTabs = false)
             }
         }
         btnNextPage.setOnClickListener {
-            if (currentCatId != 0 && currentPage < totalPages) {
+            if (currentCatId == 0) return@setOnClickListener
+            if (loadMoreFailed) {
+                loadMoreFailed = false
+                triggerLoadNextPage()
+            } else if (currentPage < totalPages) {
+                // Start next 10-page memory-safe waterfall window
                 loadPage(currentCatId, currentPage + 1, focusGridTop = true)
             }
         }
@@ -153,20 +169,31 @@ class MainActivity : AppCompatActivity() {
         rvContinue.itemAnimator = null
         rvContinue.adapter = continueAdapter
 
-        vodAdapter = VodGridAdapter { card ->
-            val site = AdaiApp.instance.activeSite() ?: return@VodGridAdapter
-            startActivity(
-                Intent(this, DetailActivity::class.java)
-                    .putExtra("vod_id", card.vodId)
-                    .putExtra("vod_name", card.title)
-                    .putExtra("vod_pic", card.pic)
-                    .putExtra("site_key", site.key)
-            )
-        }
+        vodAdapter = VodGridAdapter(
+            onItemFocused = { pos, _ -> maybeLoadNextPage(pos) },
+            onClick = { card ->
+                val site = AdaiApp.instance.activeSite() ?: return@VodGridAdapter
+                startActivity(
+                    Intent(this, DetailActivity::class.java)
+                        .putExtra("vod_id", card.vodId)
+                        .putExtra("vod_name", card.title)
+                        .putExtra("vod_pic", card.pic)
+                        .putExtra("site_key", site.key)
+                )
+            }
+        )
         rvVods.layoutManager = GridLayoutManager(this, 6)
         rvVods.itemAnimator = null
         rvVods.setItemViewCacheSize(4)
         rvVods.addOnScrollListener(ScrollPauseListener())
+        rvVods.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                if (dy > 0) {
+                    val lm = recyclerView.layoutManager as? GridLayoutManager ?: return
+                    maybeLoadNextPage(lm.findLastVisibleItemPosition())
+                }
+            }
+        })
         rvVods.adapter = vodAdapter
 
         bootstrapConfig()
@@ -345,6 +372,9 @@ class MainActivity : AppCompatActivity() {
     private fun loadHomeAndChannels() {
         val site = AdaiApp.instance.activeSite() ?: return
         loadJob?.cancel()
+        loadMoreJob?.cancel()
+        isLoadingMore = false
+        loadMoreFailed = false
         showLoading(true)
         emptyBox.visibility = View.GONE
         lastSubPosByPrimary.clear()
@@ -355,6 +385,7 @@ class MainActivity : AppCompatActivity() {
                 primaryChannels = buildPrimaryChannels(home.categories)
                 currentPrimaryPos = 0
                 currentCatId = 0
+                windowStartPage = 1
                 currentPage = 1
                 totalPages = 1
                 totalItems = home.items.size
@@ -383,14 +414,19 @@ class MainActivity : AppCompatActivity() {
     private fun loadPage(catId: Int, page: Int, focusGridTop: Boolean = false) {
         val site = AdaiApp.instance.activeSite() ?: return
         loadJob?.cancel()
+        loadMoreJob?.cancel()
         currentCatId = catId
-        currentPage = page.coerceAtLeast(1)
+        windowStartPage = page.coerceAtLeast(1)
+        currentPage = windowStartPage
+        isLoadingMore = false
+        loadMoreFailed = false
 
         PosterLoader.setPaused(false)
         PosterLoader.clearMemory()
         refreshContinueStrip()
         showLoading(true)
         emptyBox.visibility = View.GONE
+        pagerBar.visibility = View.GONE
 
         loadJob = scope.launch {
             try {
@@ -416,6 +452,63 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun maybeLoadNextPage(anchorIndex: Int) {
+        if (currentCatId == 0 || isLoadingMore || loadMoreFailed) return
+        if (currentPage >= totalPages) return
+        val pagesLoadedInWindow = currentPage - windowStartPage + 1
+        if (pagesLoadedInWindow >= MAX_WINDOW_PAGES) return
+        val count = vodAdapter.itemCount
+        if (count == 0 || anchorIndex < count - PREFETCH_THRESHOLD) return
+        triggerLoadNextPage()
+    }
+
+    private fun triggerLoadNextPage() {
+        val site = AdaiApp.instance.activeSite() ?: return
+        if (currentCatId == 0 || isLoadingMore || currentPage >= totalPages) return
+        val catId = currentCatId
+        val nextPage = currentPage + 1
+        isLoadingMore = true
+        loadMoreFailed = false
+        updatePagerBar()
+
+        loadMoreJob?.cancel()
+        loadMoreJob = scope.launch {
+            try {
+                val vodPage = TvBoxApi.fetchCategory(site, catId, nextPage)
+                if (catId != currentCatId) return@launch
+                totalPages = vodPage.pageCount.coerceAtLeast(nextPage)
+                if (vodPage.total > 0) totalItems = vodPage.total
+                vodAdapter.append(vodPage.items.map {
+                    CardEntry(it.id, it.name, it.pic, it.remarks)
+                })
+                currentPage = nextPage
+                isLoadingMore = false
+                updatePagerBar()
+            } catch (_: Throwable) {
+                if (catId != currentCatId) return@launch
+                isLoadingMore = false
+                loadMoreFailed = true
+                updatePagerBar()
+            }
+        }
+    }
+
+    private fun scrollToGridTop(focusTabs: Boolean) {
+        rvVods.scrollToPosition(0)
+        if (focusTabs) {
+            val targetRv = if (rvSubChannels.visibility == View.VISIBLE) rvSubChannels else rvChannels
+            val pos = if (targetRv === rvSubChannels) subAdapter.selectedPos else currentPrimaryPos
+            targetRv.post {
+                targetRv.findViewHolderForAdapterPosition(pos)?.itemView?.requestFocus()
+                    ?: rvVods.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
+            }
+        } else {
+            rvVods.post {
+                rvVods.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
+            }
+        }
+    }
+
     private fun renderCards(cards: List<CardEntry>, focusGridTop: Boolean) {
         vodAdapter.submit(cards)
         rvVods.scrollToPosition(0)
@@ -432,18 +525,63 @@ class MainActivity : AppCompatActivity() {
             tvTopPageHint.visibility = View.GONE
             return
         }
-        pagerBar.visibility = View.VISIBLE
+
+        val loadedCount = vodAdapter.itemCount
+        val pagesInWindow = currentPage - windowStartPage + 1
+        val reachedWindowCap = pagesInWindow >= MAX_WINDOW_PAGES && currentPage < totalPages
+        val reachedEnd = currentPage >= totalPages
+
         tvTopPageHint.visibility = View.VISIBLE
-        tvTopPageHint.text = "$currentPage / $totalPages 页"
-        tvPageInfo.text = "第 $currentPage / $totalPages 页 · 共 $totalItems 部"
-        val hasPrev = currentPage > 1
-        val hasNext = currentPage < totalPages
-        btnPrevPage.alpha = if (hasPrev) 1.0f else 0.35f
-        btnPrevPage.isFocusable = hasPrev
-        btnPrevPage.isClickable = hasPrev
-        btnNextPage.alpha = if (hasNext) 1.0f else 0.35f
-        btnNextPage.isFocusable = hasNext
-        btnNextPage.isClickable = hasNext
+        tvTopPageHint.text = when {
+            isLoadingMore -> "已加载 $loadedCount 部 · 加载中..."
+            totalItems > 0 -> "已加载 $loadedCount / $totalItems 部"
+            else -> "已加载 $loadedCount 部"
+        }
+
+        when {
+            loadMoreFailed -> {
+                pagerBar.visibility = View.VISIBLE
+                tvPageInfo.text = "第 ${currentPage + 1} 页加载中断"
+                btnPrevPage.visibility = View.VISIBLE
+                btnPrevPage.text = if (windowStartPage > 1) "⏮ 回到第 1 页" else "▲ 回到顶部"
+                btnPrevPage.alpha = 1.0f
+                btnPrevPage.isFocusable = true
+                btnPrevPage.isClickable = true
+                btnNextPage.visibility = View.VISIBLE
+                btnNextPage.text = "↻ 重试加载"
+                btnNextPage.alpha = 1.0f
+                btnNextPage.isFocusable = true
+                btnNextPage.isClickable = true
+            }
+            reachedWindowCap -> {
+                pagerBar.visibility = View.VISIBLE
+                tvPageInfo.text = "本轮已加载 $loadedCount 部（省内存分段）"
+                btnPrevPage.visibility = View.VISIBLE
+                btnPrevPage.text = if (windowStartPage > 1) "⏮ 回到第 1 页" else "▲ 回到顶部"
+                btnPrevPage.alpha = 1.0f
+                btnPrevPage.isFocusable = true
+                btnPrevPage.isClickable = true
+                btnNextPage.visibility = View.VISIBLE
+                btnNextPage.text = "继续浏览（第 ${currentPage + 1} 页起）▶"
+                btnNextPage.alpha = 1.0f
+                btnNextPage.isFocusable = true
+                btnNextPage.isClickable = true
+            }
+            reachedEnd && (loadedCount > 24 || windowStartPage > 1) -> {
+                pagerBar.visibility = View.VISIBLE
+                tvPageInfo.text = "已到底部 · 本轮共 $loadedCount 部"
+                btnPrevPage.visibility = View.VISIBLE
+                btnPrevPage.text = if (windowStartPage > 1) "⏮ 回到第 1 页" else "▲ 回到顶部"
+                btnPrevPage.alpha = 1.0f
+                btnPrevPage.isFocusable = true
+                btnPrevPage.isClickable = true
+                btnNextPage.visibility = View.GONE
+            }
+            else -> {
+                // Keep bottom clean during seamless waterfall scrolling
+                pagerBar.visibility = View.GONE
+            }
+        }
     }
 
     private fun showLoading(loading: Boolean) {
@@ -470,6 +608,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             KeyEvent.KEYCODE_BACK -> {
+                val firstVis = (rvVods.layoutManager as? GridLayoutManager)?.findFirstVisibleItemPosition() ?: 0
+                if (firstVis > 5) {
+                    scrollToGridTop(focusTabs = true)
+                    return true
+                }
                 val now = System.currentTimeMillis()
                 if (now - lastBackPressMs < 2000L) {
                     finish()

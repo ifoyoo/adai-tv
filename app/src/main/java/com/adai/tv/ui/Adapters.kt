@@ -106,14 +106,38 @@ class ScrollPauseListener : RecyclerView.OnScrollListener() {
 }
 
 class VodGridAdapter(
+    private val onItemFocused: ((position: Int, totalCount: Int) -> Unit)? = null,
     private val onClick: (CardEntry) -> Unit
 ) : RecyclerView.Adapter<VodGridAdapter.VH>() {
 
-    private var items: List<CardEntry> = emptyList()
+    private val items = ArrayList<CardEntry>()
+    private val seenKeys = HashSet<String>()
 
     fun submit(list: List<CardEntry>) {
-        items = list
+        items.clear()
+        seenKeys.clear()
+        for (c in list) {
+            if (seenKeys.add("${c.siteKey}:${c.vodId}")) {
+                items.add(c)
+            }
+        }
         notifyDataSetChanged()
+    }
+
+    /** Incrementally append next-page items without disturbing current D-pad focus. */
+    fun append(more: List<CardEntry>): Int {
+        val start = items.size
+        var added = 0
+        for (c in more) {
+            if (seenKeys.add("${c.siteKey}:${c.vodId}")) {
+                items.add(c)
+                added += 1
+            }
+        }
+        if (added > 0) {
+            notifyItemRangeInserted(start, added)
+        }
+        return added
     }
 
     override fun getItemCount(): Int = items.size
@@ -141,6 +165,16 @@ class VodGridAdapter(
         }
         PosterLoader.load(holder.ivPoster, item.pic)
         holder.itemView.setOnClickListener { onClick(item) }
+        if (onItemFocused != null) {
+            holder.itemView.setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus) {
+                    val pos = holder.bindingAdapterPosition
+                    if (pos != RecyclerView.NO_POSITION) {
+                        onItemFocused.invoke(pos, items.size)
+                    }
+                }
+            }
+        }
     }
 
     override fun onViewRecycled(holder: VH) {

@@ -25,8 +25,14 @@ import kotlinx.coroutines.launch
 
 class SearchActivity : AppCompatActivity() {
 
+    companion object {
+        private const val MAX_WINDOW_PAGES = 10
+        private const val PREFETCH_THRESHOLD = 12
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var searchJob: Job? = null
+    private var loadMoreJob: Job? = null
 
     private lateinit var etSearch: EditText
     private lateinit var rvQuick: RecyclerView
@@ -42,8 +48,12 @@ class SearchActivity : AppCompatActivity() {
     private lateinit var resultAdapter: VodGridAdapter
 
     private var currentKeyword: String = ""
+    private var windowStartPage: Int = 1
     private var currentPage: Int = 1
     private var totalPages: Int = 1
+    private var totalItems: Int = 0
+    private var isLoadingMore: Boolean = false
+    private var loadMoreFailed: Boolean = false
 
     private val hotKeywords = listOf(
         "哪吒", "流浪地球", "汪汪队", "熊出没", "小猪佩奇",
@@ -71,10 +81,22 @@ class SearchActivity : AppCompatActivity() {
             refreshQuickChips()
         }
         btnPrev.setOnClickListener {
-            if (currentPage > 1) runSearch(currentKeyword, currentPage - 1)
+            if (windowStartPage > 1) {
+                runSearch(currentKeyword, 1)
+            } else {
+                rvResults.scrollToPosition(0)
+                rvResults.post {
+                    rvResults.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
+                }
+            }
         }
         btnNext.setOnClickListener {
-            if (currentPage < totalPages) runSearch(currentKeyword, currentPage + 1)
+            if (loadMoreFailed) {
+                loadMoreFailed = false
+                triggerLoadNextPage()
+            } else if (currentPage < totalPages) {
+                runSearch(currentKeyword, currentPage + 1)
+            }
         }
 
         etSearch.setOnEditorActionListener { _, actionId, event ->
@@ -96,20 +118,31 @@ class SearchActivity : AppCompatActivity() {
         rvQuick.itemAnimator = null
         rvQuick.adapter = quickAdapter
 
-        resultAdapter = VodGridAdapter { card ->
-            val site = AdaiApp.instance.activeSite() ?: return@VodGridAdapter
-            startActivity(
-                Intent(this, DetailActivity::class.java)
-                    .putExtra("vod_id", card.vodId)
-                    .putExtra("vod_name", card.title)
-                    .putExtra("vod_pic", card.pic)
-                    .putExtra("site_key", site.key)
-            )
-        }
+        resultAdapter = VodGridAdapter(
+            onItemFocused = { pos, _ -> maybeLoadNextPage(pos) },
+            onClick = { card ->
+                val site = AdaiApp.instance.activeSite() ?: return@VodGridAdapter
+                startActivity(
+                    Intent(this, DetailActivity::class.java)
+                        .putExtra("vod_id", card.vodId)
+                        .putExtra("vod_name", card.title)
+                        .putExtra("vod_pic", card.pic)
+                        .putExtra("site_key", site.key)
+                )
+            }
+        )
         rvResults.layoutManager = GridLayoutManager(this, 6)
         rvResults.itemAnimator = null
         rvResults.setItemViewCacheSize(4)
         rvResults.addOnScrollListener(ScrollPauseListener())
+        rvResults.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                if (dy > 0) {
+                    val lm = recyclerView.layoutManager as? GridLayoutManager ?: return
+                    maybeLoadNextPage(lm.findLastVisibleItemPosition())
+                }
+            }
+        })
         rvResults.adapter = resultAdapter
 
         refreshQuickChips()
@@ -139,21 +172,27 @@ class SearchActivity : AppCompatActivity() {
         val site = AdaiApp.instance.activeSite() ?: return
 
         currentKeyword = kw
-        currentPage = page
+        windowStartPage = page.coerceAtLeast(1)
+        currentPage = windowStartPage
+        isLoadingMore = false
+        loadMoreFailed = false
         AdaiApp.instance.store.addSearchHistory(kw)
         refreshQuickChips()
 
         searchJob?.cancel()
+        loadMoreJob?.cancel()
         PosterLoader.setPaused(false)
         PosterLoader.clearMemory()
         progress.visibility = View.VISIBLE
         tvEmpty.visibility = View.GONE
+        pagerBar.visibility = View.GONE
 
         searchJob = scope.launch {
             try {
-                val res = TvBoxApi.search(site, kw, page)
+                val res = TvBoxApi.search(site, kw, currentPage)
                 progress.visibility = View.GONE
                 totalPages = res.pageCount.coerceAtLeast(1)
+                totalItems = res.total
                 val cards = res.items.map { CardEntry(it.id, it.name, it.pic, it.remarks) }
                 resultAdapter.submit(cards)
                 rvResults.scrollToPosition(0)
@@ -162,16 +201,7 @@ class SearchActivity : AppCompatActivity() {
                     tvEmpty.visibility = View.VISIBLE
                     pagerBar.visibility = View.GONE
                 } else {
-                    pagerBar.visibility = if (totalPages > 1) View.VISIBLE else View.GONE
-                    tvPage.text = "第 $currentPage / $totalPages 页 · 共 ${res.total} 条"
-                    val hasPrev = currentPage > 1
-                    val hasNext = currentPage < totalPages
-                    btnPrev.alpha = if (hasPrev) 1.0f else 0.35f
-                    btnPrev.isFocusable = hasPrev
-                    btnPrev.isClickable = hasPrev
-                    btnNext.alpha = if (hasNext) 1.0f else 0.35f
-                    btnNext.isFocusable = hasNext
-                    btnNext.isClickable = hasNext
+                    updateFooterState()
                     rvResults.post {
                         rvResults.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
                     }
@@ -180,6 +210,95 @@ class SearchActivity : AppCompatActivity() {
                 progress.visibility = View.GONE
                 tvEmpty.text = "搜索失败：${e.message ?: "请重试"}"
                 tvEmpty.visibility = View.VISIBLE
+            }
+        }
+    }
+
+    private fun maybeLoadNextPage(anchorIndex: Int) {
+        if (currentKeyword.isEmpty() || isLoadingMore || loadMoreFailed) return
+        if (currentPage >= totalPages) return
+        val pagesInWindow = currentPage - windowStartPage + 1
+        if (pagesInWindow >= MAX_WINDOW_PAGES) return
+        val count = resultAdapter.itemCount
+        if (count == 0 || anchorIndex < count - PREFETCH_THRESHOLD) return
+        triggerLoadNextPage()
+    }
+
+    private fun triggerLoadNextPage() {
+        val site = AdaiApp.instance.activeSite() ?: return
+        if (currentKeyword.isEmpty() || isLoadingMore || currentPage >= totalPages) return
+        val kw = currentKeyword
+        val nextPage = currentPage + 1
+        isLoadingMore = true
+        loadMoreFailed = false
+
+        loadMoreJob?.cancel()
+        loadMoreJob = scope.launch {
+            try {
+                val res = TvBoxApi.search(site, kw, nextPage)
+                if (kw != currentKeyword) return@launch
+                totalPages = res.pageCount.coerceAtLeast(nextPage)
+                if (res.total > 0) totalItems = res.total
+                resultAdapter.append(res.items.map { CardEntry(it.id, it.name, it.pic, it.remarks) })
+                currentPage = nextPage
+                isLoadingMore = false
+                updateFooterState()
+            } catch (_: Throwable) {
+                if (kw != currentKeyword) return@launch
+                isLoadingMore = false
+                loadMoreFailed = true
+                updateFooterState()
+            }
+        }
+    }
+
+    private fun updateFooterState() {
+        val loadedCount = resultAdapter.itemCount
+        val pagesInWindow = currentPage - windowStartPage + 1
+        val reachedWindowCap = pagesInWindow >= MAX_WINDOW_PAGES && currentPage < totalPages
+        val reachedEnd = currentPage >= totalPages
+
+        when {
+            loadMoreFailed -> {
+                pagerBar.visibility = View.VISIBLE
+                tvPage.text = "第 ${currentPage + 1} 页加载失败"
+                btnPrev.visibility = View.VISIBLE
+                btnPrev.text = if (windowStartPage > 1) "⏮ 回到第 1 页" else "▲ 回到顶部"
+                btnPrev.alpha = 1.0f
+                btnPrev.isFocusable = true
+                btnPrev.isClickable = true
+                btnNext.visibility = View.VISIBLE
+                btnNext.text = "↻ 重试加载"
+                btnNext.alpha = 1.0f
+                btnNext.isFocusable = true
+                btnNext.isClickable = true
+            }
+            reachedWindowCap -> {
+                pagerBar.visibility = View.VISIBLE
+                tvPage.text = "已加载 $loadedCount / ${totalItems.coerceAtLeast(loadedCount)} 条（省内存分段）"
+                btnPrev.visibility = View.VISIBLE
+                btnPrev.text = if (windowStartPage > 1) "⏮ 回到第 1 页" else "▲ 回到顶部"
+                btnPrev.alpha = 1.0f
+                btnPrev.isFocusable = true
+                btnPrev.isClickable = true
+                btnNext.visibility = View.VISIBLE
+                btnNext.text = "继续看后面（第 ${currentPage + 1} 页起）▶"
+                btnNext.alpha = 1.0f
+                btnNext.isFocusable = true
+                btnNext.isClickable = true
+            }
+            reachedEnd && (loadedCount > 24 || windowStartPage > 1) -> {
+                pagerBar.visibility = View.VISIBLE
+                tvPage.text = "共 $loadedCount 条结果"
+                btnPrev.visibility = View.VISIBLE
+                btnPrev.text = if (windowStartPage > 1) "⏮ 回到第 1 页" else "▲ 回到顶部"
+                btnPrev.alpha = 1.0f
+                btnPrev.isFocusable = true
+                btnPrev.isClickable = true
+                btnNext.visibility = View.GONE
+            }
+            else -> {
+                pagerBar.visibility = View.GONE
             }
         }
     }

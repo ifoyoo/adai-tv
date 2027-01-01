@@ -140,7 +140,7 @@ class SettingsActivity : AppCompatActivity() {
             append("系统版本：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ${Build.MODEL}\n")
             append("当前堆内存：${usedMb} MB / 上限 ${maxMb} MB（海报内存严格限额 8 MB · RGB_565）\n")
             append("已加载直播源：${liveCnt} 组 · 广告拦截规则：${M3u8AdFilter.adDomainCount()} 条（${if (store.adFilterEnabled) "已开启" else "已关闭"}）\n")
-            append("遥控器提示：主页支持翻页键/底部上一页下一页，播放页按上下/菜单键调出选集换源倍速跳片头")
+            append("遥控器提示：分类与搜索支持顺滑瀑布流（深滑按返回一键回顶），播放页按上下/菜单键调出选集换源倍速跳片头")
         }
     }
 }
