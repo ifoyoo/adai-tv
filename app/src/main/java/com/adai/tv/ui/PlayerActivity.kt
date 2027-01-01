@@ -131,7 +131,7 @@ class PlayerActivity : AppCompatActivity() {
         pendingSeekMs = PlaybackSession.startPositionMs
 
         if (vod == null || vod!!.routes.isEmpty()) {
-            Toast.makeText(this, "播放数据为空", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "播放信息不完整，请返回重试", Toast.LENGTH_SHORT).show()
             finish()
             return
         }
@@ -264,7 +264,7 @@ class PlayerActivity : AppCompatActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 val curPos = exo.currentPosition.coerceAtLeast(pendingSeekMs)
                 if (tryAutoNextRoute(curPos)) return
-                showCenter("播放失败，按上下键尝试切换线路或软解", loading = false, autoHide = false)
+                showCenter("播放失败，按上/下键打开控制栏切换线路或软解", loading = false, autoHide = false)
             }
         })
 
@@ -286,7 +286,7 @@ class PlayerActivity : AppCompatActivity() {
         val nextRoute = untried.firstOrNull { v.routes[it].name.startsWith("中转-") } ?: untried.first()
         routeIdx = nextRoute
         pendingSeekMs = preservePosMs
-        Toast.makeText(this, "当前线路失败，自动切换至：${v.routes[routeIdx].name}", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "当前线路失败，已自动切换到：${v.routes[routeIdx].name}", Toast.LENGTH_SHORT).show()
         initPlayerAndPlay(resetTried = false)
         return true
     }
@@ -409,7 +409,7 @@ class PlayerActivity : AppCompatActivity() {
         AdaiApp.instance.store.playSpeed = spd
         player?.playbackParameters = PlaybackParameters(spd)
         refreshHudButtons()
-        showCenter("播放倍速 ${spd}x", loading = false, autoHide = true)
+        showCenter("播放倍速 ${spd}×", loading = false, autoHide = true)
     }
 
     private fun cycleSkipIntro() {
@@ -436,7 +436,7 @@ class PlayerActivity : AppCompatActivity() {
         refreshHudButtons()
         Toast.makeText(
             this,
-            if (preferSwDecode) "已切换至：纯软解（兼容模式）" else "已切换至：硬解优先",
+            if (preferSwDecode) "已切换为软解模式" else "已切换为硬解优先",
             Toast.LENGTH_SHORT
         ).show()
         initPlayerAndPlay(resetTried = false)
@@ -517,9 +517,9 @@ class PlayerActivity : AppCompatActivity() {
         val parts = listOf(videoResLabel, routeName, dec, clockFmt.format(Date())).filter { it.isNotBlank() }
         tvHudMeta.text = parts.joinToString(" · ")
 
-        btnSpeed.text = "倍速 ${speeds[speedIndex]}x"
+        btnSpeed.text = "倍速 ${speeds[speedIndex]}×"
         val skipSec = skipIntroOptions[skipIntroIdx]
-        btnSkipIntro.text = if (skipSec == 0) "跳片头 关" else "跳片头 ${skipSec}s"
+        btnSkipIntro.text = if (skipSec == 0) "跳过片头 关" else "跳过片头 ${skipSec} 秒"
         btnAspect.text = UiFmt.aspectLabel(aspectMode)
         btnDecode.text = if (preferSwDecode) "软解" else "硬解"
         updatePlayPauseLabel()

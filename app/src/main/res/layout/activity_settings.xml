@@ -20,7 +20,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="系统设置（Android 5.1 轻量专版）"
+                android:text="设置"
                 android:textColor="@color/accent"
                 android:textSize="26sp"
                 android:textStyle="bold" />
@@ -44,7 +44,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
-            android:text="TVBox 订阅地址（支持任意标准 tvbox.json）："
+            android:text="订阅地址（填写 tvbox.json 地址，保存后自动加载）"
             android:textColor="@color/text_secondary"
             android:textSize="18sp" />
 
@@ -185,7 +185,7 @@
                 android:paddingLeft="20dp"
                 android:paddingRight="20dp"
                 android:singleLine="true"
-                android:text="当前影视站：未加载"
+                android:text="当前站点：未加载"
                 android:textColor="@color/text_pill_selector"
                 android:textSize="18sp" />
         </LinearLayout>

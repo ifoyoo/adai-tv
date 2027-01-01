@@ -138,7 +138,7 @@ class DetailActivity : AppCompatActivity() {
         val cfg = AdaiApp.instance.currentConfig
         val site = cfg?.sites?.firstOrNull { it.key == siteKey } ?: AdaiApp.instance.activeSite()
         if (site == null || vodId.isEmpty()) {
-            Toast.makeText(this, "无法定位站点信息", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "找不到当前站点，请返回首页重试", Toast.LENGTH_SHORT).show()
             finish()
             return
         }
@@ -152,7 +152,7 @@ class DetailActivity : AppCompatActivity() {
                 progress.visibility = View.GONE
                 if (item == null) {
                     btnPlayNow.text = "↻ 重新加载"
-                    tvDesc.text = "未找到该影片详情，点击「重新加载」重试或按返回键退出"
+                    tvDesc.text = "未找到影片详情，点击「重新加载」重试"
                     btnPlayNow.requestFocus()
                     Toast.makeText(this@DetailActivity, "未找到该影片详情", Toast.LENGTH_SHORT).show()
                     return@launch
@@ -163,9 +163,9 @@ class DetailActivity : AppCompatActivity() {
             } catch (e: Throwable) {
                 progress.visibility = View.GONE
                 btnPlayNow.text = "↻ 重新加载"
-                tvDesc.text = "详情加载失败：${e.message ?: "网络超时"}，点击「重新加载」重试"
+                tvDesc.text = "详情加载失败，请检查网络后重试"
                 btnPlayNow.requestFocus()
-                Toast.makeText(this@DetailActivity, "详情加载失败：${e.message}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@DetailActivity, "详情加载失败，请检查网络后重试", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -305,7 +305,7 @@ class DetailActivity : AppCompatActivity() {
             return
         }
         if (v.routes.isEmpty()) {
-            Toast.makeText(this, "该片暂无可播放线路", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "暂时没有可播放的线路，请稍后再试", Toast.LENGTH_SHORT).show()
             return
         }
         val route = v.routes.getOrNull(selectedRouteIndex) ?: v.routes.first()

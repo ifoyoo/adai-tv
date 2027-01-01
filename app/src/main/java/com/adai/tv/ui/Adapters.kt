@@ -39,9 +39,9 @@ object UiFmt {
     }
 
     fun aspectLabel(mode: Int): String = when (mode) {
-        1 -> "拉伸铺满"
-        2 -> "裁切全屏"
-        3 -> "等高缩放"
+        1 -> "铺满"
+        2 -> "裁切"
+        3 -> "保持比例"
         else -> "自适应"
     }
 

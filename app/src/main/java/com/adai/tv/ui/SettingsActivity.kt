@@ -55,12 +55,12 @@ class SettingsActivity : AppCompatActivity() {
         findViewById<View>(R.id.btnSaveUrl).setOnClickListener {
             val u = etUrl.text.toString().trim()
             if (!u.startsWith("http://") && !u.startsWith("https://")) {
-                Toast.makeText(this, "订阅地址必须以 http:// 或 https:// 开头", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "订阅地址需以 http:// 或 https:// 开头", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             AdaiApp.instance.store.configUrl = u
             AdaiApp.instance.store.activeSiteKey = ""
-            Toast.makeText(this, "已保存订阅地址，返回主页后自动重载", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "订阅已保存，返回首页后自动生效", Toast.LENGTH_SHORT).show()
             finish()
         }
 
@@ -94,7 +94,7 @@ class SettingsActivity : AppCompatActivity() {
             M3u8AdFilter.enabled = next
             Toast.makeText(
                 this,
-                if (next) "已开启智能去广告（域名黑名单 + HLS插片过滤）" else "已关闭智能去广告",
+                if (next) "智能去广告已开启" else "智能去广告已关闭",
                 Toast.LENGTH_SHORT
             ).show()
             refreshLabels()
@@ -102,7 +102,7 @@ class SettingsActivity : AppCompatActivity() {
 
         btnCache.setOnClickListener {
             PosterLoader.clearDiskAndMemory()
-            Toast.makeText(this, "海报内存与磁盘缓存已清空", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "海报缓存已清理", Toast.LENGTH_SHORT).show()
             refreshLabels()
         }
 
@@ -116,14 +116,14 @@ class SettingsActivity : AppCompatActivity() {
         btnSite.setOnClickListener {
             val cfg = AdaiApp.instance.currentConfig
             if (cfg == null || cfg.sites.size <= 1) {
-                Toast.makeText(this, "当前订阅仅包含 1 个影视站", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "当前订阅只有 1 个站点", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             val cur = AdaiApp.instance.activeSite()
             val idx = cfg.sites.indexOfFirst { it.key == cur?.key }.coerceAtLeast(0)
             val next = cfg.sites[(idx + 1) % cfg.sites.size]
             AdaiApp.instance.store.activeSiteKey = next.key
-            Toast.makeText(this, "已切换默认站为：${next.name}", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "已切换站点：${next.name}", Toast.LENGTH_SHORT).show()
             refreshLabels()
         }
 
@@ -143,7 +143,7 @@ class SettingsActivity : AppCompatActivity() {
     private fun refreshLabels() {
         val store = AdaiApp.instance.store
         btnDecode.text = if (store.preferSoftwareDecode) {
-            "解码：纯软解兼容"
+            "解码：软解兼容"
         } else {
             "解码：硬解优先"
         }
@@ -157,7 +157,7 @@ class SettingsActivity : AppCompatActivity() {
 
         val site = AdaiApp.instance.activeSite()
         val liveCnt = AdaiApp.instance.currentConfig?.lives?.size ?: 0
-        btnSite.text = "当前影视站：${site?.name ?: "未加载"}"
+        btnSite.text = "当前站点：${site?.name ?: "未加载"}"
         btnUiScale.text = "界面字号：${UiScale.label(store.uiScale)}"
         btnUiScale.isSelected = store.uiScale != 0
 
@@ -170,11 +170,11 @@ class SettingsActivity : AppCompatActivity() {
             "1.0"
         }
         tvSysInfo.text = buildString {
-            append("阿呆 TV v${verName} · Android 5.1+ 极简低内存专版\n")
-            append("系统版本：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ${Build.MODEL}\n")
-            append("当前堆内存：${usedMb} MB / 上限 ${maxMb} MB（海报内存严格限额 8 MB · RGB_565）\n")
-            append("已加载直播源：${liveCnt} 组 · 广告拦截规则：${M3u8AdFilter.adDomainCount()} 条（${if (store.adFilterEnabled) "已开启" else "已关闭"}）\n")
-            append("遥控器提示：分类与搜索支持顺滑瀑布流（深滑按返回一键回顶），播放页按上下/菜单键调出选集换源倍速跳片头")
+            append("阿呆 TV v${verName} · 轻量版\n")
+            append("设备：${Build.MODEL} · Android ${Build.VERSION.RELEASE}\n")
+            append("内存占用：${usedMb} MB / 可用上限 ${maxMb} MB · 海报缓存上限 8 MB\n")
+            append("直播源：${liveCnt} 组 · 去广告规则：${M3u8AdFilter.adDomainCount()} 条（${if (store.adFilterEnabled) "已开启" else "已关闭"}）\n")
+            append("遥控器：返回键回到顶部；播放页按上/下键打开控制栏")
         }
     }
 }

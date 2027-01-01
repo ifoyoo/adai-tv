@@ -37,13 +37,14 @@ class LibraryActivity : AppCompatActivity() {
         tvEmpty = findViewById(R.id.tvLibEmpty)
         btnClear = findViewById(R.id.btnLibClear)
         btnBack = findViewById(R.id.btnLibBack)
-        btnClear.text = if (isFavorites) "清空收藏" else "清空记录"
+        btnClear.text = if (isFavorites) "清空收藏" else "清空历史"
+        tvEmpty.text = if (isFavorites) "还没有收藏影片，在详情页点“收藏”即可添加" else "还没有观看记录，去首页挑一部吧"
 
         btnBack.setOnClickListener { finish() }
         btnClear.setOnClickListener {
             if (isFavorites) AdaiApp.instance.store.clearFavorites()
             else AdaiApp.instance.store.clearHistory()
-            Toast.makeText(this, "已清空", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, if (isFavorites) "已清空收藏" else "已清空观看历史", Toast.LENGTH_SHORT).show()
             reload()
         }
 

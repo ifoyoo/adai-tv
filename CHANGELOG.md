@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.8.3
+
+- Unified core copywriting across the app: consistent terms for 播放线路 / 选集 / 跳过片头 / 站点 / 订阅地址 / 界面字号, friendlier empty/error/loading states, no raw exception messages on TV, cleaner pagination labels and filter facet counts with `(数量)`.
+
 ## v1.8.2
 
 - UI interaction polish: filter sheet now traps D-pad focus, preserves focus while facet counts refresh, avoids flicker on reopen and restores focus to the filter button/retry button on close.

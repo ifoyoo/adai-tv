@@ -47,7 +47,7 @@ class SearchActivity : AppCompatActivity() {
         private const val SUGGEST_DEBOUNCE_MS = 110L
         private const val DEBOUNCE_MS = 350L
         private const val DEFAULT_HINT =
-            "按左侧拼音首字母即可快速搜索（支持联想经典老片）\n例如：HSH（黑社会）、GLGS（灌篮高手）、NZ（哪吒）"
+            "输入片名或拼音首字母，右侧会实时联想\n例如：HSH（黑社会）、GLGS（灌篮高手）、NZ（哪吒）"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -152,7 +152,6 @@ class SearchActivity : AppCompatActivity() {
             handler.removeCallbacks(debouncedSearch)
             setInputText("")
             resetSearchResults()
-            Toast.makeText(this, "已清空搜索框", Toast.LENGTH_SHORT).show()
             rvKeypad.postDelayed({
                 rvKeypad.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
             }, 80)
@@ -161,7 +160,7 @@ class SearchActivity : AppCompatActivity() {
             handler.removeCallbacks(debouncedSearch)
             val kw = etSearch.text.toString().trim()
             if (kw.isEmpty()) {
-                Toast.makeText(this, "请先输入拼音首字母或片名", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "请先输入片名或拼音首字母", Toast.LENGTH_SHORT).show()
             } else {
                 runSearch(kw, 1, recordHistory = true, focusResults = true)
             }
@@ -372,7 +371,7 @@ class SearchActivity : AppCompatActivity() {
         if (resultAdapter.itemCount > 0) {
             resultAdapter.submit(emptyList())
         }
-        tvEmpty.text = "继续输入拼音首字母，右上方会实时联想片名"
+        tvEmpty.text = "继续输入，右侧会实时联想片名"
         tvEmpty.visibility = View.VISIBLE
     }
 
@@ -487,7 +486,7 @@ class SearchActivity : AppCompatActivity() {
                         if (resultAdapter.itemCount > 0) {
                             updateFooterState()
                         } else {
-                            tvEmpty.text = "搜索失败：${e.message ?: "请重试"}"
+                            tvEmpty.text = "搜索失败，请稍后重试"
                             tvEmpty.visibility = View.VISIBLE
                         }
                     }
@@ -502,7 +501,7 @@ class SearchActivity : AppCompatActivity() {
                 } catch (e: Throwable) {
                     if (kw != currentKeyword) return@launch
                     progress.visibility = View.GONE
-                    tvEmpty.text = "搜索失败：${e.message ?: "请重试"}"
+                    tvEmpty.text = "搜索失败，请稍后重试"
                     tvEmpty.visibility = View.VISIBLE
                 }
             }
@@ -528,7 +527,7 @@ class SearchActivity : AppCompatActivity() {
         resultAdapter.submit(cards)
         if (cards.isEmpty()) {
             tvSummary.visibility = View.GONE
-            tvEmpty.text = "没有搜到「$kw」\n可尝试更短的拼音首字母或点击上方热搜词"
+            tvEmpty.text = "没有找到「$kw」\n换个关键词试试，或点击上方热搜"
             tvEmpty.visibility = View.VISIBLE
             pagerBar.visibility = View.GONE
             return
@@ -604,7 +603,7 @@ class SearchActivity : AppCompatActivity() {
         tvSummary.visibility = if (currentKeyword.isNotEmpty() && loadedCount > 0) View.VISIBLE else View.GONE
         tvSummary.text = when {
             isExpanding -> "已找到 $loadedCount 部 · 全网搜索中…"
-            isLoadingMore -> "已加载 $loadedCount 部 · 加载中..."
+            isLoadingMore -> "已加载 $loadedCount 部 · 加载中…"
             totalItems > 0 -> "「$currentKeyword」共 $totalItems 部"
             else -> "「$currentKeyword」$loadedCount 部"
         }
@@ -612,37 +611,37 @@ class SearchActivity : AppCompatActivity() {
         when {
             loadMoreFailed -> {
                 pagerBar.visibility = View.VISIBLE
-                tvPage.text = "第 ${currentPage + 1} 页加载失败"
+                tvPage.text = "加载失败，点击重试"
                 btnPrev.visibility = View.VISIBLE
-                btnPrev.text = if (windowStartPage > 1) "⏮ 回到第 1 页" else "▲ 回到顶部"
+                btnPrev.text = if (windowStartPage > 1) "回到第 1 页" else "回到顶部"
                 btnPrev.alpha = 1.0f
                 btnPrev.isFocusable = true
                 btnPrev.isClickable = true
                 btnNext.visibility = View.VISIBLE
-                btnNext.text = "↻ 重试加载"
+                btnNext.text = "重试"
                 btnNext.alpha = 1.0f
                 btnNext.isFocusable = true
                 btnNext.isClickable = true
             }
             reachedWindowCap -> {
                 pagerBar.visibility = View.VISIBLE
-                tvPage.text = "已加载 $loadedCount / ${totalItems.coerceAtLeast(loadedCount)} 部（省内存分段）"
+                tvPage.text = "已显示 $loadedCount / ${totalItems.coerceAtLeast(loadedCount)} 部"
                 btnPrev.visibility = View.VISIBLE
-                btnPrev.text = if (windowStartPage > 1) "⏮ 回到第 1 页" else "▲ 回到顶部"
+                btnPrev.text = if (windowStartPage > 1) "回到第 1 页" else "回到顶部"
                 btnPrev.alpha = 1.0f
                 btnPrev.isFocusable = true
                 btnPrev.isClickable = true
                 btnNext.visibility = View.VISIBLE
-                btnNext.text = "继续看后面（第 ${currentPage + 1} 页起）▶"
+                btnNext.text = "继续浏览 ▶"
                 btnNext.alpha = 1.0f
                 btnNext.isFocusable = true
                 btnNext.isClickable = true
             }
             reachedEnd && (loadedCount > 16 || windowStartPage > 1) -> {
                 pagerBar.visibility = View.VISIBLE
-                tvPage.text = "已到底部 · 共 $loadedCount 部"
+                tvPage.text = "已全部加载 · 共 $loadedCount 部"
                 btnPrev.visibility = View.VISIBLE
-                btnPrev.text = if (windowStartPage > 1) "⏮ 回到第 1 页" else "▲ 回到顶部"
+                btnPrev.text = if (windowStartPage > 1) "回到第 1 页" else "回到顶部"
                 btnPrev.alpha = 1.0f
                 btnPrev.isFocusable = true
                 btnPrev.isClickable = true

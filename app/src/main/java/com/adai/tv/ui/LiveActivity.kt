@@ -92,7 +92,7 @@ class LiveActivity : AppCompatActivity() {
 
         liveSources = AdaiApp.instance.currentConfig?.lives.orEmpty()
         if (liveSources.isEmpty()) {
-            Toast.makeText(this, "当前订阅里没有直播源", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "当前订阅里没有可用的直播源", Toast.LENGTH_SHORT).show()
             finish()
             return
         }
@@ -213,7 +213,7 @@ class LiveActivity : AppCompatActivity() {
                 renderGroupChannels()
                 playCurrentChannel(resetSub = true)
             } catch (e: Throwable) {
-                showLoading("加载「${src.name}」失败：${e.message}，按确认键切换其它直播源")
+                showLoading("直播源加载失败，按确认键切换其他直播源")
                 liveDrawer.visibility = View.VISIBLE
                 rvSources.postDelayed({ rvSources.findViewHolderForAdapterPosition(sourceIdx)?.itemView?.requestFocus() }, 80)
             }
@@ -236,7 +236,7 @@ class LiveActivity : AppCompatActivity() {
 
         AdaiApp.instance.store.lastLiveChannelName = ch.name
         showOsd(ch, src)
-        showLoading("正在切台：${ch.name}")
+        showLoading("正在切换：${ch.name}")
 
         releasePlayer()
         val exo = PlayerFactory.build(this, preferSwDecode, src.ua)
@@ -258,12 +258,12 @@ class LiveActivity : AppCompatActivity() {
                     urlSubIdx += 1
                     Toast.makeText(
                         this@LiveActivity,
-                        "${ch.name} 线路失效，切换备用源 ${urlSubIdx + 1}/${ch.urls.size}",
+                        "线路失效，已切换备用源 ${urlSubIdx + 1}/${ch.urls.size}",
                         Toast.LENGTH_SHORT
                     ).show()
                     playCurrentChannel(resetSub = false)
                 } else {
-                    showLoading("${ch.name} 播放失败，按上下键换台或按确认键换直播源")
+                    showLoading("播放失败，按上下键换台或按确认键切换直播源")
                 }
             }
         })

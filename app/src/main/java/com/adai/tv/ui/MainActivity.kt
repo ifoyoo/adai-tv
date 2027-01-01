@@ -410,7 +410,7 @@ class MainActivity : AppCompatActivity() {
         lastLoadedConfigUrl = url
         if (url.isEmpty()) {
             showLoading(false)
-            showError("尚未配置订阅地址，请点击右上角「设置」填写 tvbox.json 地址")
+            showError("尚未配置订阅地址，请点击右上角「设置」填写订阅地址")
             return
         }
         showLoading(true)
@@ -430,7 +430,7 @@ class MainActivity : AppCompatActivity() {
                 loadHomeAndChannels()
             } catch (e: Throwable) {
                 showLoading(false)
-                showError("加载订阅失败：${e.message ?: "请检查网络或设置里的订阅地址"}")
+                showError("订阅加载失败，请检查网络或订阅地址")
             }
         }
     }
@@ -442,7 +442,7 @@ class MainActivity : AppCompatActivity() {
         lastLoadedSiteKey = site?.key ?: ""
         if (cfg != null && cfg.sites.size > 1 && site != null) {
             btnSite.visibility = View.VISIBLE
-            btnSite.text = "换站(${cfg.sites.size})"
+            btnSite.text = "切换站点(${cfg.sites.size})"
         } else {
             btnSite.visibility = View.GONE
         }
@@ -456,7 +456,7 @@ class MainActivity : AppCompatActivity() {
         val next: SiteConfig = cfg.sites[(idx + 1) % cfg.sites.size]
         AdaiApp.instance.store.activeSiteKey = next.key
         updateSiteBadge()
-        Toast.makeText(this, "已切换至：${next.name}", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "已切换站点：${next.name}", Toast.LENGTH_SHORT).show()
         loadHomeAndChannels()
     }
 
@@ -574,7 +574,7 @@ class MainActivity : AppCompatActivity() {
             val count = countFor(opt.key)
             // Hide empty options; keep "全部" and the current selection visible.
             if (opt.key.isEmpty() || count > 0 || opt.key == selectedKey) {
-                out.add(FilterOption(opt.key, "${opt.label} $count"))
+                out.add(FilterOption(opt.key, "${opt.label} ($count)"))
             }
         }
         return out
@@ -791,7 +791,7 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Throwable) {
                 showLoading(false)
-                showError("加载首页失败：${e.message ?: "网络异常"}")
+                showError("首页加载失败，请检查网络后重试")
             }
         }
     }
@@ -841,11 +841,11 @@ class MainActivity : AppCompatActivity() {
                 updatePagerBar()
                 showLoading(false)
                 if (vodPage.items.isEmpty()) {
-                    showError("当前筛选条件下暂无影片，可切换其他类型 / 地区 / 年份")
+                    showError("没有找到符合条件的影片，试试放宽筛选条件")
                 }
             } catch (e: Throwable) {
                 showLoading(false)
-                showError("加载失败：${e.message ?: "网络超时"}")
+                showError("加载失败，请检查网络后重试")
             }
         }
     }
@@ -996,7 +996,7 @@ class MainActivity : AppCompatActivity() {
 
         tvTopPageHint.visibility = View.VISIBLE
         tvTopPageHint.text = when {
-            isLoadingMore -> "已加载 $loadedCount 部 · 加载中..."
+            isLoadingMore -> "已加载 $loadedCount 部 · 加载中…"
             totalItems > 0 -> "共 $totalItems 部 · 已加载 $loadedCount"
             else -> "已加载 $loadedCount 部"
         }
@@ -1004,25 +1004,25 @@ class MainActivity : AppCompatActivity() {
         when {
             loadMoreFailed -> {
                 pagerBar.visibility = View.VISIBLE
-                tvPageInfo.text = "第 ${currentPage + 1} 页加载中断"
+                tvPageInfo.text = "加载失败，点击重试"
                 btnPrevPage.visibility = View.VISIBLE
-                btnPrevPage.text = if (windowStartPage > 1) "⏮ 回到第 1 页" else "▲ 回到顶部"
+                btnPrevPage.text = if (windowStartPage > 1) "回到第 1 页" else "回到顶部"
                 btnNextPage.visibility = View.VISIBLE
-                btnNextPage.text = "↻ 重试加载"
+                btnNextPage.text = "重试"
             }
             reachedWindowCap -> {
                 pagerBar.visibility = View.VISIBLE
-                tvPageInfo.text = "本轮已加载 $loadedCount 部"
+                tvPageInfo.text = "已加载 $loadedCount 部"
                 btnPrevPage.visibility = View.VISIBLE
-                btnPrevPage.text = if (windowStartPage > 1) "⏮ 回到第 1 页" else "▲ 回到顶部"
+                btnPrevPage.text = if (windowStartPage > 1) "回到第 1 页" else "回到顶部"
                 btnNextPage.visibility = View.VISIBLE
                 btnNextPage.text = "继续浏览 ▶"
             }
             reachedEnd && (loadedCount > 24 || windowStartPage > 1) -> {
                 pagerBar.visibility = View.VISIBLE
-                tvPageInfo.text = "已到底部 · 本轮共 $loadedCount 部"
+                tvPageInfo.text = "已全部加载 · 共 $loadedCount 部"
                 btnPrevPage.visibility = View.VISIBLE
-                btnPrevPage.text = if (windowStartPage > 1) "⏮ 回到第 1 页" else "▲ 回到顶部"
+                btnPrevPage.text = if (windowStartPage > 1) "回到第 1 页" else "回到顶部"
                 btnNextPage.visibility = View.GONE
             }
             else -> {
@@ -1073,7 +1073,7 @@ class MainActivity : AppCompatActivity() {
                     finish()
                 } else {
                     lastBackPressMs = now
-                    Toast.makeText(this, "再按一次返回键退出阿呆 TV", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "再按一次返回键退出", Toast.LENGTH_SHORT).show()
                 }
                 return true
             }
