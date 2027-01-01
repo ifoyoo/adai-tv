@@ -521,7 +521,7 @@ def _route_display_name(base_name: str, probe) -> str:
     return "·".join(parts)
 
 
-def _route_entry_sort_key(entry, health_map, now: int, max_ep: int):
+def _route_entry_sort_key(entry, health_map, now: int, max_ep: int, reports=None):
     sr = entry["sr"]
     probe = entry["probe"]
     h = health_map.get(sr["source_key"], {})
@@ -531,6 +531,12 @@ def _route_entry_sort_key(entry, health_map, now: int, max_ep: int):
         status = 0 if state == -1 else (3 if state == 0 else 6)
     else:
         status = 0 if state == 1 else (2 if state == 0 else 4)
+    client = reports.get(entry.get("route_key", "")) if reports else None
+    recent_fail = bool(client and client["ok"] == 0 and now - int(client["ts"] or 0) < 12 * 3600)
+    recent_ok = bool(client and client["ok"] == 1 and now - int(client["ts"] or 0) < 24 * 3600)
+    if recent_fail:
+        status += 5
+    client_bonus = -1 if recent_ok else 0
     qrank = _quality_rank_from_probe(probe)
     if qrank == 0 and not probe:
         qhint = _quality_hint_from_url(sr["vod_play_url"])
@@ -540,7 +546,7 @@ def _route_entry_sort_key(entry, health_map, now: int, max_ep: int):
     ep = sr["episode_count"] or 1
     ep_bucket = 0 if ep >= max_ep * 0.8 else 1
     return (
-        cooled, status, -qrank, ttfb, -speed, ep_bucket, -ep,
+        cooled, status, client_bonus, -qrank, ttfb, -speed, ep_bucket, -ep,
         sr["source_priority"], h.get("avg_latency_ms", 1000),
     )
 
@@ -589,6 +595,7 @@ def assemble_vods(
         max_ep = max((sr["episode_count"] or 1) for sr in routes)
         play_froms: List[str] = []
         play_urls: List[str] = []
+        route_keys: List[str] = []
 
         if not full_routes:
             def list_sort_key(sr):
@@ -667,7 +674,16 @@ def assemble_vods(
                         entries.append({"kind": "proxy", "sr": sr, "probe": probe, "state": 1, "url": fu})
                         relay_ok_fallback += 1
 
-            entries.sort(key=lambda e: _route_entry_sort_key(e, health_map, now, max_ep))
+            try:
+                reports = {
+                    r["route_key"]: r
+                    for r in conn.execute("SELECT * FROM line_reports WHERE vod_id = ?", (vid,)).fetchall()
+                }
+            except Exception:
+                reports = {}
+            for e in entries:
+                e["route_key"] = f"{e['sr']['source_key']}|{e['kind']}"
+            entries.sort(key=lambda e: _route_entry_sort_key(e, health_map, now, max_ep, reports))
             chosen_entries = []
             seen_direct_urls = set()
             for e in entries:
@@ -679,6 +695,7 @@ def assemble_vods(
                 if len(chosen_entries) >= MAX_DETAIL_ROUTES:
                     break
 
+            route_keys = [e["route_key"] for e in chosen_entries]
             for e in chosen_entries:
                 sr = e["sr"]
                 base_name = sr["vod_play_from"] or sr["source_name"]
@@ -709,6 +726,7 @@ def assemble_vods(
                 "vod_time": r["vod_time"],
                 "vod_play_from": "$$$".join(play_froms),
                 "vod_play_url": "$$$".join(play_urls),
+                "vod_route_keys": route_keys,
             })
         else:
             items.append({
@@ -1475,19 +1493,23 @@ def assemble_detail_with_variants(conn, req_ids: List[int], base_url: str) -> Li
         if len(pairs) > 1:
             froms: List[str] = []
             urls: List[str] = []
+            merged_keys: List[str] = []
             for idx, (row, item) in enumerate(pairs):
                 label = db.extract_version_label(row["vod_name"])
                 if not label:
                     label = "原版" if idx == 0 else f"版本{idx + 1}"
                 fs = (item.get("vod_play_from") or "").split("$$$")
                 us = (item.get("vod_play_url") or "").split("$$$")
-                for f, u in zip(fs, us):
+                ks = item.get("vod_route_keys") or []
+                for fi, (f, u) in enumerate(zip(fs, us)):
                     if not f or not u:
                         continue
                     froms.append(f"{label}·{f}")
                     urls.append(u)
+                    merged_keys.append(ks[fi] if fi < len(ks) else "")
             base_item["vod_play_from"] = "$$$".join(froms[:12])
             base_item["vod_play_url"] = "$$$".join(urls[:12])
+            base_item["vod_route_keys"] = merged_keys[:12]
         base_item["versions"] = [
             {
                 "vod_id": row["id"],
@@ -1686,6 +1708,34 @@ class TVBoxHandler(BaseHTTPRequestHandler):
                 self._send_json({"code": 0, "msg": "unsupported", "total": 0})
             else:
                 self._send_json({"code": 1, "facets": facets})
+            return
+
+        # 0.7 Client technical line health report (startup success / timeout / error), no user score involved.
+        if ac == "line_report":
+            vid_raw = (q.get("id", [""])[0] or "").strip()
+            route_key = (q.get("key", [""])[0] or "").strip()
+            ok = 1 if (q.get("ok", ["0"])[0] or "").strip() in ("1", "true", "True") else 0
+            ms_raw = (q.get("ms", ["0"])[0] or "0").strip()
+            ms = int(ms_raw) if ms_raw.isdigit() else 0
+            if not vid_raw.isdigit() or not re.fullmatch(r"[A-Za-z0-9_\-|]{1,80}", route_key):
+                self._send_json({"code": 0, "msg": "invalid report"})
+                return
+            conn = db.connect_db()
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO line_reports (vod_id, route_key, source_key, ok, startup_ms, ts)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(vod_id, route_key) DO UPDATE SET
+                            source_key = excluded.source_key, ok = excluded.ok,
+                            startup_ms = excluded.startup_ms, ts = excluded.ts
+                        """,
+                        (int(vid_raw), route_key, route_key.split("|")[0], ok, ms, int(time.time())),
+                    )
+            finally:
+                conn.close()
+            self._send_json({"code": 1})
             return
 
         # Only core TVBox-compatible actions are exposed; removed admin/stats endpoints return unsupported.

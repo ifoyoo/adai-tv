@@ -436,6 +436,16 @@ def init_db() -> None:
                 PRIMARY KEY (vod_id, source_key)
             );
             CREATE INDEX IF NOT EXISTS idx_line_probes_vod ON line_probes(vod_id);
+            CREATE TABLE IF NOT EXISTS line_reports (
+                vod_id      INTEGER NOT NULL,
+                route_key   TEXT NOT NULL,
+                source_key  TEXT DEFAULT '',
+                ok          INTEGER NOT NULL DEFAULT 0,
+                startup_ms  INTEGER DEFAULT 0,
+                ts          INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (vod_id, route_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_line_reports_vod ON line_reports(vod_id);
             """
         )
         conn.commit()

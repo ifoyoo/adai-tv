@@ -1,0 +1,10 @@
+[Unit]
+Description=Run TVBox Warm Line Probe nightly at 03:15
+
+[Timer]
+OnCalendar=*-*-* 03:15:00
+RandomizedDelaySec=600
+Persistent=true
+
+[Install]
+WantedBy=timers.target

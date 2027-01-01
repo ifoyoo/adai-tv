@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
 import android.widget.ProgressBar
@@ -26,11 +27,24 @@ import com.adai.tv.data.HistoryEntry
 import com.adai.tv.data.VodItem
 import com.adai.tv.net.M3u8AdFilter
 import com.adai.tv.net.PosterLoader
+import com.adai.tv.net.TvBoxApi
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 class PlayerActivity : AppCompatActivity() {
+
+    companion object {
+        private const val STARTUP_TIMEOUT_MS = 8_000L
+        private const val REBUFFER_TIMEOUT_MS = 6_000L
+    }
+
+    private val reportScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(UiScale.wrap(newBase))
@@ -78,6 +92,10 @@ class PlayerActivity : AppCompatActivity() {
     private var seekStreak: Int = 0
     private var autoNextRunnable: Runnable? = null
     private var autoNextLeft: Int = 0
+    private var watchdog: Runnable? = null
+    private var firstFrameRendered: Boolean = false
+    private var routeStartedAt: Long = 0L
+    private var routeOutcomeReported: Boolean = false
 
     private val handler = Handler(Looper.getMainLooper())
     private val clockFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
@@ -173,6 +191,7 @@ class PlayerActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         cancelAutoNext()
+        cancelWatchdog()
         handler.removeCallbacks(tickRunnable)
         saveProgress()
         player?.pause()
@@ -181,6 +200,8 @@ class PlayerActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         cancelAutoNext()
+        cancelWatchdog()
+        reportScope.cancel()
         M3u8AdFilter.onAdsFiltered = null
         handler.removeCallbacksAndMessages(null)
         saveProgress()
@@ -188,6 +209,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun releasePlayer() {
+        cancelWatchdog()
         playerView.player = null
         player?.release()
         player = null
@@ -203,6 +225,10 @@ class PlayerActivity : AppCompatActivity() {
         val ep = route.episodes[epIdx]
 
         cancelAutoNext()
+        cancelWatchdog()
+        firstFrameRendered = false
+        routeOutcomeReported = false
+        routeStartedAt = SystemClock.elapsedRealtime()
         if (resetTried) triedRoutes.clear()
         triedRoutes.add(routeIdx)
         videoResLabel = ""
@@ -228,10 +254,25 @@ class PlayerActivity : AppCompatActivity() {
                 }
             }
 
+            override fun onRenderedFirstFrame() {
+                firstFrameRendered = true
+                cancelWatchdog()
+                if (!routeOutcomeReported) {
+                    routeOutcomeReported = true
+                    reportRouteOutcome(true)
+                }
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 when (playbackState) {
-                    Player.STATE_BUFFERING -> showCenter("正在缓冲 · ${route.name}", loading = true, autoHide = false)
+                    Player.STATE_BUFFERING -> {
+                        showCenter("正在缓冲 · ${route.name}", loading = true, autoHide = false)
+                        if (firstFrameRendered && watchdog == null) {
+                            armWatchdog(REBUFFER_TIMEOUT_MS)
+                        }
+                    }
                     Player.STATE_READY -> {
+                        if (firstFrameRendered) cancelWatchdog()
                         centerStatusBox.visibility = View.GONE
                         if (!appliedStartSeek) {
                             appliedStartSeek = true
@@ -252,7 +293,10 @@ class PlayerActivity : AppCompatActivity() {
                         }
                         updatePlayPauseLabel()
                     }
-                    Player.STATE_ENDED -> scheduleAutoNext()
+                    Player.STATE_ENDED -> {
+                        cancelWatchdog()
+                        scheduleAutoNext()
+                    }
                     else -> {}
                 }
             }
@@ -262,6 +306,11 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                cancelWatchdog()
+                if (!routeOutcomeReported) {
+                    routeOutcomeReported = true
+                    reportRouteOutcome(false)
+                }
                 val curPos = exo.currentPosition.coerceAtLeast(pendingSeekMs)
                 if (tryAutoNextRoute(curPos)) return
                 showCenter("播放失败，按上/下键打开控制栏切换线路或软解", loading = false, autoHide = false)
@@ -276,6 +325,44 @@ class PlayerActivity : AppCompatActivity() {
         exo.setMediaItem(MediaItem.fromUri(ep.url))
         exo.prepare()
         exo.playWhenReady = true
+        armWatchdog(STARTUP_TIMEOUT_MS)
+    }
+
+    private fun armWatchdog(timeoutMs: Long) {
+        cancelWatchdog()
+        val r = object : Runnable {
+            override fun run() {
+                watchdog = null
+                val exo = player ?: return
+                if (!exo.playWhenReady || exo.playbackState == Player.STATE_ENDED) return
+                if (!routeOutcomeReported) {
+                    routeOutcomeReported = true
+                    reportRouteOutcome(false)
+                }
+                val curPos = exo.currentPosition.coerceAtLeast(pendingSeekMs)
+                if (tryAutoNextRoute(curPos)) {
+                    Toast.makeText(this@PlayerActivity, "线路响应较慢，已自动切换线路", Toast.LENGTH_SHORT).show()
+                } else {
+                    showCenter("当前线路加载缓慢，可按上/下键打开控制栏切换其他线路", loading = false, autoHide = false)
+                }
+            }
+        }
+        watchdog = r
+        handler.postDelayed(r, timeoutMs)
+    }
+
+    private fun cancelWatchdog() {
+        watchdog?.let { handler.removeCallbacks(it) }
+        watchdog = null
+    }
+
+    private fun reportRouteOutcome(ok: Boolean) {
+        val v = vod ?: return
+        val key = v.routeKeys.getOrNull(routeIdx) ?: return
+        val site = AdaiApp.instance.currentConfig?.sites?.firstOrNull { it.key == siteKey }
+            ?: AdaiApp.instance.activeSite() ?: return
+        val elapsed = (SystemClock.elapsedRealtime() - routeStartedAt).coerceAtLeast(0L)
+        reportScope.launch { TvBoxApi.reportLine(site, v.id, key, ok, elapsed) }
     }
 
     private fun tryAutoNextRoute(preservePosMs: Long): Boolean {
@@ -283,10 +370,11 @@ class PlayerActivity : AppCompatActivity() {
         val untried = v.routes.indices.filter { it !in triedRoutes }
         if (untried.isEmpty()) return false
 
-        val nextRoute = untried.firstOrNull { v.routes[it].name.startsWith("中转-") } ?: untried.first()
+        // Server routes are already ordered by availability > quality > speed; try the next one in that order.
+        val nextRoute = untried.firstOrNull { it > routeIdx } ?: untried.first()
         routeIdx = nextRoute
         pendingSeekMs = preservePosMs
-        Toast.makeText(this, "当前线路失败，已自动切换到：${v.routes[routeIdx].name}", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "已自动切换到：${v.routes[routeIdx].name}", Toast.LENGTH_SHORT).show()
         initPlayerAndPlay(resetTried = false)
         return true
     }
@@ -369,10 +457,12 @@ class PlayerActivity : AppCompatActivity() {
         val exo = player ?: return
         if (exo.isPlaying) {
             exo.pause()
+            cancelWatchdog()
             showCenter("已暂停", loading = false, autoHide = true)
         } else {
             exo.play()
             showCenter("继续播放", loading = false, autoHide = true)
+            if (firstFrameRendered) armWatchdog(REBUFFER_TIMEOUT_MS) else armWatchdog(STARTUP_TIMEOUT_MS)
         }
         updatePlayPauseLabel()
     }

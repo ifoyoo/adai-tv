@@ -449,6 +449,41 @@ def print_stats() -> None:
         conn.close()
 
 
+def run_warm_probes(limit: int = 30) -> None:
+    """Nightly pre-warm of cached line probes for the hottest titles."""
+    import agg
+    conn = db.connect_db()
+    try:
+        rows = conn.execute(
+            "SELECT id FROM vods WHERE vod_pic != '' AND source_count >= 3 "
+            "ORDER BY hot_score DESC, source_count DESC, vod_time DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    finally:
+        conn.close()
+    futs = []
+    t0 = time.monotonic()
+    for r in rows:
+        conn = db.connect_db()
+        try:
+            srs = conn.execute(
+                "SELECT source_key, vod_play_url FROM vod_sources WHERE vod_id = ?", (r["id"],)
+            ).fetchall()
+        finally:
+            conn.close()
+        for sr in srs:
+            fu = agg.first_episode_url(sr["vod_play_url"])
+            if fu and fu.startswith("http"):
+                fut = agg._schedule_line_probe(r["id"], sr["source_key"], fu)
+                if fut is not None:
+                    futs.append(fut)
+    if futs:
+        done, not_done = concurrent.futures.wait(futs, timeout=600)
+        log(f"Warm line probes: titles={len(rows)} submitted={len(futs)} done={len(done)} pending={len(not_done)} in {time.monotonic() - t0:.1f}s")
+    else:
+        log("Warm line probes: nothing scheduled")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="TVBox SQLite background sync")
     parser.add_argument("--init", action="store_true", help="Initial multi-page backfill + kids harvest")
@@ -460,6 +495,8 @@ def main() -> None:
     parser.add_argument("--index-pages", type=int, default=1200, help="Max ac=list pages per source for --index-titles")
     parser.add_argument("--reconcile", action="store_true", help="Run majority-consensus DB reconciler only")
     parser.add_argument("--prune-cache", action="store_true", help="Prune image cache directory")
+    parser.add_argument("--warm-probes", action="store_true", help="Pre-warm playback line probes for hot titles")
+    parser.add_argument("--warm-limit", type=int, default=30, help="Number of hot titles for --warm-probes")
     parser.add_argument("--stats", action="store_true", help="Print DB stats")
     parser.add_argument("--pages", type=int, default=12, help="Pages per source for --init")
     args = parser.parse_args()
@@ -476,7 +513,7 @@ def main() -> None:
 
     if args.stats and not (
         args.init or args.rebuild or args.incremental or args.kids
-        or args.classics or args.index_titles or args.reconcile or args.prune_cache
+        or args.classics or args.index_titles or args.reconcile or args.prune_cache or args.warm_probes
     ):
         print_stats()
         return
@@ -508,6 +545,8 @@ def main() -> None:
             print_stats()
         if args.prune_cache:
             prune_img_cache()
+        if args.warm_probes:
+            run_warm_probes(limit=args.warm_limit)
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         lock_fd.close()

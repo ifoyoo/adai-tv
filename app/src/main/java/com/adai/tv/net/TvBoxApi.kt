@@ -238,6 +238,21 @@ object TvBoxApi {
         }
     }
 
+    /** Report technical playback outcome of a specific route (never used for content popularity). */
+    suspend fun reportLine(site: SiteConfig, vodId: String, routeKey: String, ok: Boolean, startupMs: Long) {
+        try {
+            val params = mapOf(
+                "ac" to "line_report",
+                "id" to vodId,
+                "key" to routeKey,
+                "ok" to if (ok) "1" else "0",
+                "ms" to startupMs.coerceAtLeast(0L).toString()
+            )
+            extractJsonObject(fetchString(buildApiUrl(site.api, params)))
+        } catch (_: Throwable) {
+        }
+    }
+
     suspend fun fetchDetail(site: SiteConfig, vodId: String): VodItem? = withContext(Dispatchers.IO) {
         val url = buildApiUrl(site.api, mapOf("ac" to "detail", "ids" to vodId))
         val page = parseVodPage(extractJsonObject(fetchString(url)))
@@ -318,6 +333,13 @@ object TvBoxApi {
                 )
             }
         }
+        val routeKeys = ArrayList<String>()
+        val keyArr = v.optJSONArray("vod_route_keys")
+        if (keyArr != null) {
+            for (j in 0 until keyArr.length()) {
+                routeKeys.add(keyArr.optString(j, "").trim())
+            }
+        }
         return VodItem(
             id = id,
             typeId = v.optInt("type_id", 0),
@@ -335,7 +357,8 @@ object TvBoxApi {
                 v.optString("vod_play_from", ""),
                 v.optString("vod_play_url", "")
             ),
-            versions = versions
+            versions = versions,
+            routeKeys = routeKeys
         )
     }
 

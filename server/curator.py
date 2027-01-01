@@ -156,7 +156,7 @@ def evaluate_candidate(session, cand: Dict) -> Dict:
         cleaned = db.clean_play_routes(x.get("vod_play_from", ""), x.get("vod_play_url", ""), name)
         if cleaned:
             playable += 1
-            if len(sample_m3u8s) < 3:
+            if len(sample_m3u8s) < 5:
                 first_u = cleaned[1].split("#", 1)[0].split("$", 1)[1]
                 sample_m3u8s.append(first_u)
 
@@ -181,12 +181,44 @@ def evaluate_candidate(session, cand: Dict) -> Dict:
     relay_ok = relay_hits >= min(2, len(sample_m3u8s)) and relay_hits >= 1
     res["relay_ok"] = relay_ok
 
+    # Real stream playback probe (resolution / start TTFB / first-segment speed) through the same probe
+    # engine used by the detail API. This makes source curation reflect actual playback, not just API latency.
+    streams = []
+    quality_label = ""
+    try:
+        import agg as _agg
+        for u in sample_m3u8s:
+            try:
+                streams.append(_agg._probe_route(0, key, u))
+            except Exception:
+                continue
+        ok_probes = [x for x in streams if x.get("playable")]
+        stream_ratio = (len(ok_probes) / len(streams)) if streams else 0.0
+        avg_ttfb = int(sum(int(x.get("ttfb_ms") or 0) for x in ok_probes) / len(ok_probes)) if ok_probes else 9999
+        avg_speed = int(sum(int(x.get("speed_kb_s") or 0) for x in ok_probes) / len(ok_probes)) if ok_probes else 0
+        best_h = max((int(x.get("height") or 0) for x in ok_probes), default=0)
+        quality_label = _agg._quality_label_from_height(best_h) if best_h else ""
+        if not quality_label:
+            quality_label = next((x.get("quality") or "" for x in ok_probes if x.get("quality")), "")
+    except Exception:
+        stream_ratio = 0.0
+        avg_ttfb = 9999
+        avg_speed = 0
+    res["stream_ok_ratio"] = round(stream_ratio, 2)
+    res["stream_ttfb_ms"] = avg_ttfb
+    res["stream_speed_kb_s"] = avg_speed
+    res["stream_quality"] = quality_label
+
     speed_score = max(0.0, 50.0 - res["latency_ms"] / 80.0)
     catalog_score = min(25.0, res["total"] / 8000.0) if res["total"] > 0 else 10.0
     clean_score = res["clean_ratio"] * 15.0
     play_score = res["playable_ratio"] * 15.0
     relay_bonus = 18.0 if relay_ok else 0.0
-    res["score"] = round(speed_score + catalog_score + clean_score + play_score + relay_bonus, 1)
+    stream_score = stream_ratio * 30.0
+    if stream_ratio > 0:
+        stream_score += max(0.0, (3500 - avg_ttfb) / 3500.0) * 12.0
+        stream_score += min(1.0, avg_speed / 500.0) * 8.0
+    res["score"] = round(speed_score + catalog_score + clean_score + play_score + relay_bonus + stream_score, 1)
     res["ok"] = True
     return res
 
@@ -268,7 +300,9 @@ def main() -> None:
         print(
             f"[{idx:02d}] {r['key']:10s} ({r['name']:4s}) score={r['score']:5.1f} "
             f"ms={r['latency_ms']:4d} tot={r['total']:7d} play={r['playable_ratio']:.2f} "
-            f"clean={r['clean_ratio']:.2f} relay_ok={str(r['relay_ok']):5s} | {r['api']}"
+            f"clean={r['clean_ratio']:.2f} relay_ok={str(r['relay_ok']):5s} "
+            f"stream={r.get('stream_ok_ratio', 0):.2f} ttfb={r.get('stream_ttfb_ms', 9999)}ms "
+            f"speed={r.get('stream_speed_kb_s', 0)}KB/s q={r.get('stream_quality', '') or '-'} | {r['api']}"
         )
 
     dups = [r for r in passed if r.get("dup_of")]

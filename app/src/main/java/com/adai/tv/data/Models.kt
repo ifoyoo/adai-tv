@@ -57,7 +57,8 @@ data class VodItem(
     val content: String = "",
     val time: String = "",
     val routes: List<PlayRoute> = emptyList(),
-    val versions: List<VodVersion> = emptyList()
+    val versions: List<VodVersion> = emptyList(),
+    val routeKeys: List<String> = emptyList()
 )
 
 data class FilterFacets(

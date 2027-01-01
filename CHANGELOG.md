@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.10.0
+
+- P1/P2 resource optimization: Player now has 8s startup and 6s rebuffer watchdogs that auto-switch to the next best route preserving position; buffer tuning keeps the 12MB cap while lowering startup waits (8s min / 20s max / 1s playback buffer / 2s after rebuffer); failover follows server route order instead of hardcoding relay routes.
+- Client technical line health reporting: detail responses include `vod_route_keys`; Player reports startup success / timeout / error per route via `ac=line_report` (technical health only, no content popularity scoring); recent client failures demote routes and recent successes give a small tie-break.
+- Source pool curation now probes real playback streams per candidate (sample 5 lines): playable ratio, TTFB, first-segment speed and best quality feed the curator score, with new stream metrics printed for selected sources.
+- Nightly warm line-probe job: `sync.py --warm-probes` (default 30 hot titles) and `tvbox-probe.timer` (daily 03:15) pre-populate `line_probes` for instant detail ranking.
+
 ## v1.9.0
 
 - Resource quality & speed optimization (P0): server now probes playback lines (HLS master `RESOLUTION`/`BANDWIDTH`, TTFB, first-segment speed) into cached `line_probes`; route ordering prefers verified-playable > higher quality (1080P > 4K-on-old-box > 720P) > faster TTFB/speed; failed direct lines promote their relay route; detail routes show quality/speed labels (e.g. `魔都·720P·偏慢`, `红牛·快速`, `中转-聚量`); `TVBOX_MAX_ROUTES` raised from 6 to 10.

@@ -278,6 +278,8 @@ class SearchRegressionTest(unittest.TestCase):
             {"kind": "direct", "sr": sr("dead"), "probe": probe(0, "", 0, 0, 0), "state": -1},
             {"kind": "proxy", "sr": sr("dead"), "probe": probe(0, "", 0, 0, 0), "state": -1},
         ]
+        for e in entries:
+            e["route_key"] = f"{e['sr']['source_key']}|{e['kind']}"
         ordered = sorted(entries, key=lambda e: agg._route_entry_sort_key(e, {}, now, 1))
         self.assertEqual(ordered[0]["sr"]["source_key"], "fast1080")
         proxy_pos = next(i for i, e in enumerate(ordered) if e["kind"] == "proxy")
@@ -286,6 +288,10 @@ class SearchRegressionTest(unittest.TestCase):
         )
         self.assertLess(proxy_pos, direct_dead_pos)
         self.assertEqual(ordered[-1]["sr"]["source_key"], "dead")
+        # A recent client-side playback failure demotes the otherwise-best line.
+        reports = {"fast1080|direct": {"ok": 0, "ts": now}}
+        ordered2 = sorted(entries, key=lambda e: agg._route_entry_sort_key(e, {}, now, 1, reports))
+        self.assertNotEqual(ordered2[0]["sr"]["source_key"], "fast1080")
         self.assertEqual(ordered[-1]["kind"], "direct")
 
     def test_detail_routes_show_quality_and_speed_labels(self):
@@ -306,6 +312,7 @@ class SearchRegressionTest(unittest.TestCase):
             conn.close()
         froms = items[0]["vod_play_from"].split("$$$")
         self.assertTrue(any("1080P" in f and "快速" in f for f in froms), froms)
+        self.assertEqual(len(items[0].get("vod_route_keys") or []), len(froms))
 
     def test_search_log_records_zero_results(self):
         res = self._search("zzzznotfound", allow_remote=True)
