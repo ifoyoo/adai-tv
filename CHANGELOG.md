@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.7.0
+
+- Search accuracy: store upstream aliases (`vod_sub`), English titles (`vod_en`), `vod_class` and normalize traditional Chinese; search matches aliases/English/pinyin aliases (e.g. `龙城岁月`, `Election`, `lcsy` → 《黑社会》).
+- Group dub/edition variants (粤语版/国语版/普通话版...) into one search result; detail page merges variant routes and shows version labels (e.g. 粤语版·线路).
+- Instant two-phase search: local SQLite results render immediately while upstream fan-out fills in asynchronously; cancel stale OkHttp calls on new input.
+- Filter sheet now shows counts per 类型/地区/年份 and hides empty options (`ac=facets`); search misses/latency are logged (`search_log`, `ac=search_stats`).
+- Add 10 server search/filter regression tests and run them in CI; add `server/requirements.txt`.
+
 ## v1.6.0
 
 - Overhaul search relevance: strict Pinyin prefix matching for initials/full Pinyin (fixes `HSH` returning unrelated titles such as 《交换生活的我们2》), exact/prefix/contains ladder ranking, curated classics + live title-index sync so 《黑社会》《黑社会2：以和为贵》 are searchable by `HSH`/`heishehui`, and stale/empty-result cache invalidation.

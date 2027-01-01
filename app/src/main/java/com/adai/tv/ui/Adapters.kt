@@ -88,6 +88,7 @@ fun vodMeta(v: VodItem): String {
     if (v.year.isNotBlank()) parts.add(v.year)
     if (v.area.isNotBlank()) parts.add(v.area)
     if (parts.isEmpty() && v.typeName.isNotBlank()) parts.add(v.typeName)
+    if (v.versions.size > 1) parts.add("${v.versions.size}个版本")
     return parts.joinToString(" · ")
 }
 

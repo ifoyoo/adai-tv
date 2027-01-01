@@ -24,6 +24,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.adai.tv.AdaiApp
 import com.adai.tv.R
 import com.adai.tv.data.SuggestItem
+import com.adai.tv.data.VodPage
 import com.adai.tv.net.PosterLoader
 import com.adai.tv.net.TvBoxApi
 import kotlinx.coroutines.CoroutineScope
@@ -48,6 +49,7 @@ class SearchActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private var suggestJob: Job? = null
     private var searchJob: Job? = null
+    private var expandJob: Job? = null
     private var loadMoreJob: Job? = null
     private var suppressWatcher: Boolean = false
 
@@ -79,6 +81,7 @@ class SearchActivity : AppCompatActivity() {
     private var totalItems: Int = 0
     private var isLoadingMore: Boolean = false
     private var loadMoreFailed: Boolean = false
+    private var isExpanding: Boolean = false
 
     private val keypadChars = (
         ('A'..'Z').map { it.toString() } + ('0'..'9').map { it.toString() }
@@ -343,8 +346,10 @@ class SearchActivity : AppCompatActivity() {
 
     private fun showTypingHint() {
         searchJob?.cancel()
+        expandJob?.cancel()
         loadMoreJob?.cancel()
         currentKeyword = ""
+        isExpanding = false
         progress.visibility = View.GONE
         tvSummary.visibility = View.GONE
         pagerBar.visibility = View.GONE
@@ -358,6 +363,7 @@ class SearchActivity : AppCompatActivity() {
     private fun resetSearchResults() {
         suggestJob?.cancel()
         searchJob?.cancel()
+        expandJob?.cancel()
         loadMoreJob?.cancel()
         currentKeyword = ""
         windowStartPage = 1
@@ -366,6 +372,7 @@ class SearchActivity : AppCompatActivity() {
         totalItems = 0
         isLoadingMore = false
         loadMoreFailed = false
+        isExpanding = false
         progress.visibility = View.GONE
         resultAdapter.submit(emptyList())
         suggestSection.visibility = View.GONE
@@ -405,41 +412,106 @@ class SearchActivity : AppCompatActivity() {
         }
 
         searchJob?.cancel()
+        expandJob?.cancel()
         loadMoreJob?.cancel()
+        isExpanding = false
         PosterLoader.setPaused(false)
         PosterLoader.clearMemory()
         progress.visibility = View.VISIBLE
         tvEmpty.visibility = View.GONE
         pagerBar.visibility = View.GONE
 
-        searchJob = scope.launch {
-            try {
-                val res = TvBoxApi.search(site, kw, currentPage)
-                if (kw != currentKeyword) return@launch
-                progress.visibility = View.GONE
-                totalPages = res.pageCount.coerceAtLeast(1)
-                totalItems = res.total
-                val cards = res.items.map { CardEntry(it.id, it.name, it.pic, it.remarks, sub = vodMeta(it)) }
-                resultAdapter.submit(cards)
-                rvResults.scrollToPosition(0)
-                if (cards.isEmpty()) {
-                    tvSummary.visibility = View.GONE
-                    tvEmpty.text = "没有搜到「$kw」\n可尝试更短的拼音首字母或点击上方热搜词"
-                    tvEmpty.visibility = View.VISIBLE
-                    pagerBar.visibility = View.GONE
-                } else {
-                    updateFooterState()
-                    if (focusResults) {
-                        rvResults.post {
-                            rvResults.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
+        if (currentPage == 1) {
+            // Phase 1: instant local results. Phase 2: upstream fan-out fills in more without blocking.
+            isExpanding = true
+            searchJob = scope.launch {
+                var needRemote = true
+                try {
+                    val localRes = TvBoxApi.search(site, kw, 1, remote = false)
+                    if (kw != currentKeyword) return@launch
+                    if (!localRes.partial) {
+                        needRemote = false
+                        isExpanding = false
+                        renderSearchResult(localRes, kw, focusResults)
+                    } else if (localRes.items.isNotEmpty()) {
+                        totalPages = localRes.pageCount.coerceAtLeast(1)
+                        totalItems = localRes.total
+                        val cards = localRes.items.map { CardEntry(it.id, it.name, it.pic, it.remarks, sub = vodMeta(it)) }
+                        resultAdapter.submit(cards)
+                        rvResults.scrollToPosition(0)
+                        progress.visibility = View.GONE
+                        tvEmpty.visibility = View.GONE
+                        updateFooterState()
+                        if (focusResults) {
+                            rvResults.post {
+                                rvResults.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
+                            }
+                        }
+                    } else {
+                        progress.visibility = View.VISIBLE
+                        tvEmpty.text = "正在全网搜索「$kw」…"
+                        tvEmpty.visibility = View.VISIBLE
+                    }
+                } catch (_: Throwable) {
+                    if (kw != currentKeyword) return@launch
+                    // Local phase failed: still try the full upstream search below.
+                }
+                if (!needRemote || kw != currentKeyword) return@launch
+                expandJob?.cancel()
+                expandJob = scope.launch {
+                    try {
+                        val fullRes = TvBoxApi.search(site, kw, 1, remote = true)
+                        if (kw != currentKeyword) return@launch
+                        isExpanding = false
+                        renderSearchResult(fullRes, kw, focusResults)
+                    } catch (e: Throwable) {
+                        if (kw != currentKeyword) return@launch
+                        isExpanding = false
+                        progress.visibility = View.GONE
+                        if (resultAdapter.itemCount > 0) {
+                            updateFooterState()
+                        } else {
+                            tvEmpty.text = "搜索失败：${e.message ?: "请重试"}"
+                            tvEmpty.visibility = View.VISIBLE
                         }
                     }
                 }
-            } catch (e: Throwable) {
-                if (kw != currentKeyword) return@launch
-                progress.visibility = View.GONE
-                tvEmpty.text = "搜索失败：${e.message ?: "请重试"}"
-                tvEmpty.visibility = View.VISIBLE
+            }
+        } else {
+            searchJob = scope.launch {
+                try {
+                    val res = TvBoxApi.search(site, kw, currentPage)
+                    if (kw != currentKeyword) return@launch
+                    renderSearchResult(res, kw, focusResults)
+                } catch (e: Throwable) {
+                    if (kw != currentKeyword) return@launch
+                    progress.visibility = View.GONE
+                    tvEmpty.text = "搜索失败：${e.message ?: "请重试"}"
+                    tvEmpty.visibility = View.VISIBLE
+                }
+            }
+        }
+    }
+
+    private fun renderSearchResult(res: VodPage, kw: String, focusResults: Boolean) {
+        progress.visibility = View.GONE
+        totalPages = res.pageCount.coerceAtLeast(1)
+        totalItems = res.total
+        val cards = res.items.map { CardEntry(it.id, it.name, it.pic, it.remarks, sub = vodMeta(it)) }
+        resultAdapter.submit(cards)
+        rvResults.scrollToPosition(0)
+        if (cards.isEmpty()) {
+            tvSummary.visibility = View.GONE
+            tvEmpty.text = "没有搜到「$kw」\n可尝试更短的拼音首字母或点击上方热搜词"
+            tvEmpty.visibility = View.VISIBLE
+            pagerBar.visibility = View.GONE
+        } else {
+            tvEmpty.visibility = View.GONE
+            updateFooterState()
+            if (focusResults) {
+                rvResults.post {
+                    rvResults.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
+                }
             }
         }
     }
@@ -461,6 +533,8 @@ class SearchActivity : AppCompatActivity() {
         val nextPage = currentPage + 1
         isLoadingMore = true
         loadMoreFailed = false
+        expandJob?.cancel()
+        isExpanding = false
         updateFooterState()
 
         loadMoreJob?.cancel()
@@ -491,6 +565,7 @@ class SearchActivity : AppCompatActivity() {
 
         tvSummary.visibility = if (currentKeyword.isNotEmpty() && loadedCount > 0) View.VISIBLE else View.GONE
         tvSummary.text = when {
+            isExpanding -> "「$currentKeyword」已找到 $loadedCount 部 · 正在全网搜索…"
             isLoadingMore -> "已加载 $loadedCount 部 · 加载中..."
             totalItems > 0 -> "「$currentKeyword」共 $totalItems 部"
             else -> "「$currentKeyword」$loadedCount 部"

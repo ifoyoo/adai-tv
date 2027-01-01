@@ -89,7 +89,7 @@ except Exception:
     _LIBC = None
 
 _SEARCH_CACHE_LOCK = threading.Lock()
-_SEARCH_CACHE: Dict[str, Tuple[float, List[int], int, float]] = {}
+_SEARCH_CACHE: Dict[str, Tuple[float, List[Tuple[int, List[int]]], int, float]] = {}
 _SEARCH_CACHE_EPOCH = 0
 _DNS_SAFE_CACHE_LOCK = threading.Lock()
 _DNS_SAFE_CACHE: Dict[str, Tuple[float, bool]] = {}
@@ -355,41 +355,39 @@ _RE_ASCII_SEARCH = re.compile(r"^[a-z0-9\s\-_:：.'\"&+]+$")
 
 
 def _local_search_ids(conn, wd: str, wd_alnum: str, is_ascii: bool) -> Tuple[List[int], List[int], int]:
-    """SQLite search with a strict relevance ladder.
+    """SQLite candidate selection with strict prefix matching + alias/English/繁体 support.
 
-    Returns (strong_ids, weak_ids, strong_title_hits).
-    For Pinyin queries only *prefix* matches are strong (HSH -> 黑社会/黑社会2),
-    while arbitrary initials-substring hits are relegated to the weak tier and
-    never suppress upstream fan-out.
+    Returns (strong_ids, weak_ids, strong_hits). Final ordering is done in Python
+    by _rank_search_candidates so aliases participate in the same relevance ladder.
     """
     if is_ascii and wd_alnum:
         pfx = f"{wd_alnum}%"
         rows = conn.execute(
             """
-            SELECT id,
-                   CASE WHEN pinyin_abbr = ? OR pinyin_full = ? OR norm_title = ? OR lower(vod_name) = ? THEN 0
-                        WHEN pinyin_abbr LIKE ? THEN 1
-                        WHEN pinyin_full LIKE ? THEN 2
-                        WHEN norm_title LIKE ? OR lower(vod_name) LIKE ? THEN 3
-                        ELSE 4 END AS tier
-            FROM vods
+            SELECT id FROM vods
             WHERE pinyin_abbr LIKE ? OR pinyin_full LIKE ?
                OR norm_title LIKE ? OR lower(vod_name) LIKE ?
-            ORDER BY tier ASC, length(vod_name) ASC, source_count DESC,
-                     hot_score DESC, vod_time DESC, id DESC
-            LIMIT 160
+            ORDER BY (pinyin_abbr = ? OR pinyin_full = ? OR norm_title = ? OR lower(vod_name) = ?) DESC,
+                     length(vod_name) ASC, source_count DESC, hot_score DESC, vod_time DESC, id DESC
+            LIMIT 250
             """,
-            (
-                wd_alnum, wd_alnum, wd_alnum, wd_alnum,
-                pfx, pfx, pfx, pfx,
-                pfx, pfx, pfx, pfx,
-            ),
+            (pfx, pfx, pfx, pfx, wd_alnum, wd_alnum, wd_alnum, wd_alnum),
         ).fetchall()
         strong = [r["id"] for r in rows]
+        rows_a = conn.execute(
+            """
+            SELECT v.id FROM vod_aliases va JOIN vods v ON v.id = va.vod_id
+            WHERE va.pinyin_abbr LIKE ? OR va.pinyin_full LIKE ? OR va.norm_alias LIKE ?
+            ORDER BY (va.pinyin_abbr = ? OR va.pinyin_full = ? OR va.norm_alias = ?) DESC,
+                     length(v.vod_name) ASC, v.source_count DESC, v.hot_score DESC, v.id DESC
+            LIMIT 150
+            """,
+            (pfx, pfx, pfx, wd_alnum, wd_alnum, wd_alnum),
+        ).fetchall()
+        strong.extend(r["id"] for r in rows_a)
+        strong = list(dict.fromkeys(strong))
         strong_set = set(strong)
         weak: List[int] = []
-        # A mid-string match is only useful for 4+ chars of full pinyin/title.
-        # e.g. "shehui" -> hei-shehui, never "hsh" -> j-hs-h-dwm.
         if len(wd_alnum) >= 4:
             any_q = f"%{wd_alnum}%"
             rows2 = conn.execute(
@@ -401,7 +399,16 @@ def _local_search_ids(conn, wd: str, wd_alnum: str, is_ascii: bool) -> Tuple[Lis
                 """,
                 (any_q, any_q, any_q),
             ).fetchall()
-            weak = [r["id"] for r in rows2 if r["id"] not in strong_set][:60]
+            rows3 = conn.execute(
+                """
+                SELECT v.id FROM vod_aliases va JOIN vods v ON v.id = va.vod_id
+                WHERE va.pinyin_full LIKE ? OR va.pinyin_abbr LIKE ? OR va.norm_alias LIKE ?
+                ORDER BY v.source_count DESC, v.hot_score DESC, v.id DESC
+                LIMIT 100
+                """,
+                (any_q, any_q, any_q),
+            ).fetchall()
+            weak = [r["id"] for r in list(rows2) + list(rows3) if r["id"] not in strong_set][:80]
         return strong, weak, len(strong)
 
     like_any = f"%{wd}%"
@@ -412,41 +419,82 @@ def _local_search_ids(conn, wd: str, wd_alnum: str, is_ascii: bool) -> Tuple[Lis
     if len(wd) >= 2:
         rows = conn.execute(
             """
-            SELECT id,
-                   CASE WHEN vod_name = ? OR norm_title = ? THEN 0
-                        WHEN vod_name LIKE ? OR norm_title LIKE ? THEN 1
-                        WHEN vod_name LIKE ? OR norm_title LIKE ? THEN 2
-                        ELSE 3 END AS tier
-            FROM vods
+            SELECT id FROM vods
             WHERE vod_name LIKE ? OR norm_title LIKE ?
                OR vod_actor LIKE ? OR vod_director LIKE ?
-            ORDER BY tier ASC, length(vod_name) ASC, source_count DESC,
-                     hot_score DESC, vod_time DESC, id DESC
-            LIMIT 200
+            ORDER BY (vod_name = ? OR norm_title = ?) DESC,
+                     (vod_name LIKE ? OR norm_title LIKE ?) DESC,
+                     (vod_name LIKE ? OR norm_title LIKE ?) DESC,
+                     length(vod_name) ASC, source_count DESC, hot_score DESC, vod_time DESC, id DESC
+            LIMIT 250
             """,
-            (
-                wd, norm_wd, like_prefix, norm_prefix, like_any, norm_any,
-                like_any, norm_any, like_any, like_any,
-            ),
+            (like_any, norm_any, like_any, like_any, wd, norm_wd, like_prefix, norm_prefix, like_any, norm_any),
         ).fetchall()
-        title_hits = sum(1 for r in rows if r["tier"] < 3)
     else:
         rows = conn.execute(
             """
-            SELECT id,
-                   CASE WHEN vod_name = ? OR norm_title = ? THEN 0
-                        WHEN vod_name LIKE ? OR norm_title LIKE ? THEN 1
-                        ELSE 2 END AS tier
-            FROM vods
+            SELECT id FROM vods
             WHERE vod_name LIKE ? OR norm_title LIKE ?
-            ORDER BY tier ASC, length(vod_name) ASC, source_count DESC,
-                     hot_score DESC, vod_time DESC, id DESC
-            LIMIT 120
+            ORDER BY (vod_name = ? OR norm_title = ?) DESC,
+                     (vod_name LIKE ? OR norm_title LIKE ?) DESC,
+                     length(vod_name) ASC, source_count DESC, hot_score DESC, vod_time DESC, id DESC
+            LIMIT 150
             """,
-            (wd, norm_wd, like_prefix, norm_prefix, like_any, norm_any),
+            (like_any, norm_any, wd, norm_wd, like_prefix, norm_prefix),
         ).fetchall()
-        title_hits = len(rows)
-    return [r["id"] for r in rows], [], title_hits
+    strong = [r["id"] for r in rows]
+    rows_a = conn.execute(
+        """
+        SELECT v.id FROM vod_aliases va JOIN vods v ON v.id = va.vod_id
+        WHERE va.norm_alias LIKE ?
+        ORDER BY (va.norm_alias = ?) DESC, (va.norm_alias LIKE ?) DESC,
+                 length(v.vod_name) ASC, v.source_count DESC, v.hot_score DESC, v.id DESC
+        LIMIT 150
+        """,
+        (norm_any, norm_wd, norm_prefix),
+    ).fetchall()
+    strong.extend(r["id"] for r in rows_a)
+    strong = list(dict.fromkeys(strong))
+    return strong, [], len(strong)
+
+
+_CLASSIC_NORM_CACHE: Optional[set] = None
+
+
+def _classic_norm_set():
+    global _CLASSIC_NORM_CACHE
+    if _CLASSIC_NORM_CACHE is None:
+        try:
+            _CLASSIC_NORM_CACHE = {db.normalize_title(s) for s in db.load_classic_seeds()}
+        except Exception:
+            _CLASSIC_NORM_CACHE = set()
+    return _CLASSIC_NORM_CACHE
+
+
+def _ascii_contains_match(q: str, name: str, norm: str, full: str) -> bool:
+    """Allow mid-string Pinyin matching (hei-shehui) without matching inside an English word (Selection)."""
+    if len(q) < 4:
+        return False
+    name_l = (name or "").lower()
+    if re.search(r"(?<![a-z0-9])" + re.escape(q), name_l):
+        return True
+    if norm and re.search(r"(?<![a-z0-9])" + re.escape(q), norm):
+        return True
+    # Pure-Chinese titles have concatenated Pinyin; mixed/English titles must match at a word start above.
+    if not re.search(r"[a-z]", name_l) and q in full:
+        return True
+    return False
+
+
+def _text_contains_query(q: str, text: str) -> bool:
+    """Boundary-aware contains for ASCII words (Election must not match Selection)."""
+    if not q or not text:
+        return False
+    ql = q.lower()
+    tl = text.lower()
+    if re.fullmatch(r"[a-z0-9]+", ql):
+        return re.search(r"(?<![a-z0-9])" + re.escape(ql), tl) is not None
+    return ql in tl
 
 
 def _rank_search_candidates(
@@ -469,45 +517,73 @@ def _rank_search_candidates(
         """,
         ids,
     ).fetchall()
+    alias_map: Dict[int, List[Tuple[str, str, str]]] = {}
+    for ar in conn.execute(
+        f"SELECT vod_id, norm_alias, pinyin_abbr, pinyin_full FROM vod_aliases WHERE vod_id IN ({ph})",
+        ids,
+    ).fetchall():
+        alias_map.setdefault(ar["vod_id"], []).append(
+            (ar["norm_alias"] or "", ar["pinyin_abbr"] or "", ar["pinyin_full"] or "")
+        )
     remote_norm = [db.normalize_title(q) or q for q in remote_queries]
     scored = []
     for r in rows:
         name = r["vod_name"] or ""
+        name_l = name.lower()
         norm = r["norm_title"] or ""
         abbr = r["pinyin_abbr"] or ""
         full = r["pinyin_full"] or ""
         act = (r["vod_actor"] or "") + " " + (r["vod_director"] or "")
+        aliases = alias_map.get(r["id"], [])
+        alias_text = " ".join(a[0] for a in aliases)
 
         if is_ascii:
             q = wd_alnum
             tier: Optional[int] = None
-            if abbr == q or full == q or norm == q:
+            if (
+                abbr == q or full == q or norm == q or name_l == q
+                or any(an == q or aa == q or af == q for an, aa, af in aliases)
+            ):
                 tier = 0
             elif abbr.startswith(q):
                 tier = 1
             elif full.startswith(q):
                 tier = 2
-            elif norm.startswith(q):
+            elif norm.startswith(q) or name_l.startswith(q):
                 tier = 3
-            elif len(q) >= 4 and q in full:
+            elif any(aa.startswith(q) or af.startswith(q) or an.startswith(q) for an, aa, af in aliases):
                 tier = 4
-            elif len(q) >= 4 and norm and q in norm:
+            elif len(q) >= 4 and _ascii_contains_match(q, name, norm, full):
                 tier = 5
+            elif len(q) >= 4 and any(
+                _ascii_contains_match(q, an, an, af) for an, aa, af in aliases
+            ):
+                tier = 6
             else:
                 best: Optional[int] = None
                 for ri, rq in enumerate(remote_queries):
                     nrq = remote_norm[ri] if ri < len(remote_norm) else rq
-                    if name == rq or norm == nrq:
+                    rq_l = rq.lower()
+                    nrq_l = nrq.lower()
+                    alias_hit = any(
+                        _text_contains_query(rq, an) or _text_contains_query(nrq, an)
+                        for an, _, _ in aliases
+                    )
+                    if name == rq or norm == nrq or name_l == rq_l:
                         sub = 0
-                    elif name.startswith(rq) or (nrq and norm.startswith(nrq)):
+                    elif name_l.startswith(rq_l) or (nrq_l and norm.startswith(nrq_l)):
                         sub = 1
-                    elif rq and (rq in name or (nrq and nrq in norm)):
+                    elif (
+                        _text_contains_query(rq, name)
+                        or _text_contains_query(nrq, norm)
+                        or alias_hit
+                    ):
                         sub = 2
-                    elif len(rq) >= 2 and rq in act:
+                    elif len(rq) >= 2 and (_text_contains_query(rq, act) or alias_hit):
                         sub = 3
                     else:
                         continue
-                    cand = 6 + sub if ri == 0 else 10 + ri * 4 + sub
+                    cand = 7 + sub if ri == 0 else 11 + ri * 4 + sub
                     if best is None or cand < best:
                         best = cand
                 if best is None:
@@ -516,20 +592,26 @@ def _rank_search_candidates(
         else:
             q = wd
             nq = db.normalize_title(wd) or wd
-            if name == q or norm == nq:
+            alias_norms = [a[0] for a in aliases]
+            if name == q or norm == nq or any(an == nq for an in alias_norms):
                 tier = 0
             elif name.startswith(q) or norm.startswith(nq):
                 tier = 1
-            elif q in name or (nq and nq in norm):
+            elif any(an.startswith(nq) for an in alias_norms):
                 tier = 2
-            elif q in act:
+            elif q in name or (nq and nq in norm):
                 tier = 3
+            elif any(nq and nq in an for an in alias_norms):
+                tier = 4
+            elif len(q) >= 2 and q in act:
+                tier = 5
             else:
                 continue
 
         scored.append((
             tier,
             -int(r["source_count"] or 0),
+            0 if norm in _classic_norm_set() else 1,
             -float(r["hot_score"] or 0),
             len(name),
             r["vod_time"] or "",
@@ -540,38 +622,107 @@ def _rank_search_candidates(
     return [x[-1] for x in scored]
 
 
-def perform_search(wd: str, pg: int, base_url: str) -> Dict:
+def _group_search_ids(conn, ids: List[int], max_versions: int = 8) -> List[Tuple[int, List[int]]]:
+    """Collapse dub/edition variants (粤语版/国语版/普通话版...) into one result group."""
+    if not ids:
+        return []
+    ph = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        f"SELECT id, cat_id, core_title, vod_name FROM vods WHERE id IN ({ph})",
+        ids,
+    ).fetchall()
+    by_id = {r["id"]: r for r in rows}
+    groups: Dict[str, List[int]] = {}
+    order: List[str] = []
+    for vid in ids:
+        r = by_id.get(vid)
+        if r is None:
+            continue
+        core = r["core_title"] or db.core_title(r["vod_name"])
+        key = f"{db._media_group(r['cat_id'])}:{core or r['vod_name']}"
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        if len(groups[key]) < max_versions:
+            groups[key].append(vid)
+    out: List[Tuple[int, List[int]]] = []
+    for k in order:
+        members = groups[k]
+        # Prefer the clean base title (without 粤语版/国语版 suffix) as the representative.
+        rep = members[0]
+        for vid in members:
+            r = by_id.get(vid)
+            if r is not None and not db.extract_version_label(r["vod_name"]):
+                rep = vid
+                break
+        ordered_members = [rep] + [v for v in members if v != rep]
+        out.append((rep, ordered_members))
+    return out
+
+
+_SEARCH_LOG_COUNTER = 0
+
+
+def _log_search(conn, keyword: str, local_hits: int, remote_hits: int, total_hits: int,
+                elapsed_ms: int, partial: int = 0, cached: int = 0) -> None:
+    global _SEARCH_LOG_COUNTER
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO search_log
+                    (keyword, norm_key, ts, local_hits, remote_hits, total_hits, elapsed_ms, partial, cached)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    keyword[:80], keyword.lower()[:80], int(time.time()), int(local_hits),
+                    int(remote_hits), int(total_hits), int(elapsed_ms), int(partial), int(cached),
+                ),
+            )
+            _SEARCH_LOG_COUNTER += 1
+            if _SEARCH_LOG_COUNTER % 100 == 0:
+                conn.execute(
+                    "DELETE FROM search_log WHERE id <= (SELECT COALESCE(MAX(id), 0) FROM search_log) - 5000"
+                )
+    except Exception:
+        pass
+
+
+def perform_search(wd: str, pg: int, base_url: str, allow_remote: bool = True) -> Dict:
     global _SEARCH_CACHE_EPOCH
-    wd = wd.strip()
+    start_mono = time.monotonic()
+    wd = db.to_simplified(wd.strip())
     key = wd.lower()
     wd_alnum = re.sub(r"[^a-z0-9]+", "", key)
     is_ascii = bool(wd_alnum) and bool(_RE_ASCII_SEARCH.match(key))
-    now_mono = time.monotonic()
 
-    cached_ids: Optional[List[int]] = None
+    cached_groups: Optional[List[Tuple[int, List[int]]]] = None
+    cached_hit = False
     with _SEARCH_CACHE_LOCK:
         entry = _SEARCH_CACHE.get(key)
-        if entry and entry[2] == _SEARCH_CACHE_EPOCH and now_mono - entry[0] < entry[3]:
-            cached_ids = entry[1]
+        if entry and entry[2] == _SEARCH_CACHE_EPOCH and start_mono - entry[0] < entry[3]:
+            cached_groups = entry[1]
+            cached_hit = True
 
     conn = db.connect_db()
     try:
-        if cached_ids is None:
-            # 1. Local SQLite hits immediately (strict relevance ladder).
+        if cached_groups is None:
+            # 1. Local SQLite candidates (strict prefix ladder + aliases).
             strong_ids, weak_ids, strong_hits = _local_search_ids(conn, wd, wd_alnum, is_ascii)
 
             # 2. Sparse local record? Translate Pinyin -> Chinese via title_index and fan out upstream.
             remote_queries: List[str] = []
-            if is_ascii and len(wd_alnum) >= 2 and strong_hits < 6:
-                for sg in db.query_suggestions(conn, wd_alnum, limit=6):
-                    if not any(prev in sg for prev in remote_queries):
-                        remote_queries.append(sg)
-                    if len(remote_queries) >= 3:
-                        break
-                if not remote_queries and len(wd_alnum) >= 4:
-                    remote_queries.append(wd_alnum)
-            elif not is_ascii and len(wd) >= 2 and strong_hits < 10:
-                remote_queries.append(wd)
+            if allow_remote:
+                if is_ascii and len(wd_alnum) >= 2 and strong_hits < 6:
+                    for sg in db.query_suggestions(conn, wd_alnum, limit=6):
+                        if not any(prev in sg for prev in remote_queries):
+                            remote_queries.append(sg)
+                        if len(remote_queries) >= 3:
+                            break
+                    if not remote_queries and len(wd_alnum) >= 4:
+                        remote_queries.append(wd_alnum)
+                elif not is_ascii and len(wd) >= 2 and strong_hits < 10:
+                    remote_queries.append(wd)
 
             remote_ids: List[int] = []
             remote_attempted = bool(remote_queries)
@@ -590,7 +741,6 @@ def perform_search(wd: str, pg: int, base_url: str) -> Dict:
                     return src, qword, data, latency_ms
 
                 futs = []
-                # Multi-title auto-translation: fastest 6 sources per title keeps latency crisp.
                 target_sources = active[:6] if len(remote_queries) > 1 else active
                 for qword in remote_queries:
                     for s in target_sources:
@@ -612,36 +762,43 @@ def perform_search(wd: str, pg: int, base_url: str) -> Dict:
                         upserted = db.upsert_items(conn, src, data["list"], force_kids=False, allow_unclassified=True)
                         remote_ids.extend(upserted)
 
-            # 3. Merge candidates, re-rank with a strict relevance ladder, and invalidate stale caches
-            # whenever fresh upstream rows landed.
             if remote_ids:
                 with _SEARCH_CACHE_LOCK:
                     _SEARCH_CACHE_EPOCH += 1
             candidates = list(dict.fromkeys(strong_ids + remote_ids + weak_ids))
-            if remote_ids:
-                cached_ids = _rank_search_candidates(conn, candidates, wd, wd_alnum, is_ascii, remote_queries)
-            else:
-                # Keep the SQL ladder ordering for pure-local results.
-                cached_ids = [i for i in candidates]
+            ranked = _rank_search_candidates(
+                conn, candidates, wd, wd_alnum, is_ascii, remote_queries if allow_remote else []
+            )
+            cached_groups = _group_search_ids(conn, ranked)
 
-            if remote_attempted:
-                if remote_ids:
-                    ttl = SEARCH_TTL_SEC
-                elif strong_hits >= (6 if is_ascii else 10):
-                    ttl = 60.0
+            if allow_remote and (remote_attempted or strong_hits >= (6 if is_ascii else 10)):
+                if remote_attempted:
+                    ttl = SEARCH_TTL_SEC if (remote_ids or strong_hits >= (6 if is_ascii else 10)) else 15.0
                 else:
-                    ttl = 15.0
+                    ttl = 60.0
                 with _SEARCH_CACHE_LOCK:
                     if len(_SEARCH_CACHE) > 300:
                         oldest = sorted(_SEARCH_CACHE.items(), key=lambda kv: kv[1][0])[:150]
                         for k, _ in oldest:
                             _SEARCH_CACHE.pop(k, None)
-                    _SEARCH_CACHE[key] = (now_mono, cached_ids, _SEARCH_CACHE_EPOCH, ttl)
+                    _SEARCH_CACHE[key] = (start_mono, cached_groups, _SEARCH_CACHE_EPOCH, ttl)
 
-        total = len(cached_ids)
+        total = len(cached_groups)
+        if allow_remote:
+            _log_search(
+                conn, wd,
+                len(cached_groups) if cached_hit else strong_hits,
+                len(remote_ids) if not cached_hit else 0,
+                total,
+                int((time.monotonic() - start_mono) * 1000),
+                0,
+                1 if cached_hit else 0,
+            )
+
         pagecount = max(1, math.ceil(total / PAGE_SIZE)) if total else 1
         start = (pg - 1) * PAGE_SIZE
-        page_ids = cached_ids[start : start + PAGE_SIZE]
+        page_groups = cached_groups[start : start + PAGE_SIZE]
+        page_ids = [g[0] for g in page_groups]
 
         if page_ids:
             ph = ",".join("?" for _ in page_ids)
@@ -651,6 +808,33 @@ def perform_search(wd: str, pg: int, base_url: str) -> Dict:
             }
             ordered_rows = [rows_map[i] for i in page_ids if i in rows_map]
             items = assemble_vods(conn, ordered_rows, base_url, full_routes=False)
+
+            member_ids = [mid for _, members in page_groups for mid in members]
+            phm = ",".join("?" for _ in member_ids)
+            mem_rows = {
+                r["id"]: r
+                for r in conn.execute(
+                    f"SELECT id, vod_name, vod_year, vod_remarks, vod_area FROM vods WHERE id IN ({phm})",
+                    member_ids,
+                ).fetchall()
+            }
+            versions_by_rep: Dict[int, List[Dict]] = {}
+            for rep_id, members in page_groups:
+                if len(members) > 1:
+                    versions_by_rep[rep_id] = [
+                        {
+                            "vod_id": mid,
+                            "vod_name": mem_rows[mid]["vod_name"],
+                            "vod_year": mem_rows[mid]["vod_year"] or "",
+                            "vod_remarks": mem_rows[mid]["vod_remarks"] or "",
+                            "vod_area": mem_rows[mid]["vod_area"] or "",
+                        }
+                        for mid in members if mid in mem_rows
+                    ]
+            for item in items:
+                vs = versions_by_rep.get(item["vod_id"])
+                if vs:
+                    item["versions"] = vs
         else:
             items = []
 
@@ -661,10 +845,248 @@ def perform_search(wd: str, pg: int, base_url: str) -> Dict:
             "pagecount": pagecount,
             "limit": str(PAGE_SIZE),
             "total": total,
+            "partial": bool(allow_remote is False and not cached_hit),
             "list": items,
         }
     finally:
         conn.close()
+
+
+CHANNEL_QUERIES = {
+    10: ("cat_id = 2 AND vod_pic != ''", "hot_score DESC, vod_time DESC, id DESC"),
+    11: ("cat_id = 3 AND vod_pic != ''", "hot_score DESC, vod_time DESC, id DESC"),
+    1:  ("is_kids = 1", "hot_score DESC, rank_score DESC, id DESC"),
+    2:  ("cat_id = 2", "hot_score DESC, source_count DESC, vod_time DESC, id DESC"),
+    3:  ("cat_id = 3", "hot_score DESC, source_count DESC, vod_time DESC, id DESC"),
+    4:  ("cat_id = 4", "hot_score DESC, source_count DESC, vod_time DESC, id DESC"),
+    5:  ("cat_id = 5", "hot_score DESC, source_count DESC, vod_time DESC, id DESC"),
+    6:  ("cat_id = 6", "hot_score DESC, source_count DESC, vod_time DESC, id DESC"),
+    21: ("cat_id = 2 AND sub_type IN ('动作片','战争片')", "hot_score DESC, vod_time DESC, id DESC"),
+    22: ("cat_id = 2 AND sub_type = '喜剧片'", "hot_score DESC, vod_time DESC, id DESC"),
+    23: ("cat_id = 2 AND sub_type IN ('科幻片','奇幻片','冒险片','灾难片')", "hot_score DESC, vod_time DESC, id DESC"),
+    24: ("cat_id = 2 AND sub_type IN ('剧情片','历史片','家庭片')", "hot_score DESC, vod_time DESC, id DESC"),
+    25: ("cat_id = 2 AND sub_type = '爱情片'", "hot_score DESC, vod_time DESC, id DESC"),
+    26: ("cat_id = 2 AND sub_type IN ('恐怖片','惊悚片','悬疑片','犯罪片')", "hot_score DESC, vod_time DESC, id DESC"),
+    27: ("(sub_type = '动画电影' OR (is_kids = 1 AND max_ep <= 2))", "hot_score DESC, vod_time DESC, id DESC"),
+    31: ("cat_id = 3 AND sub_type = '国产剧'", "hot_score DESC, vod_time DESC, id DESC"),
+    32: ("cat_id = 3 AND sub_type = '欧美剧'", "hot_score DESC, vod_time DESC, id DESC"),
+    33: ("cat_id = 3 AND sub_type IN ('韩剧','日剧')", "hot_score DESC, vod_time DESC, id DESC"),
+    34: ("cat_id = 3 AND sub_type = '港台剧'", "hot_score DESC, vod_time DESC, id DESC"),
+}
+
+SORT_SQL = {
+    "hot": "hot_score DESC, source_count DESC, vod_time DESC, id DESC",
+    "new": "vod_time DESC, hot_score DESC, source_count DESC, id DESC",
+    "classic": (
+        "(CASE WHEN CAST(substr(vod_year, 1, 4) AS INTEGER) BETWEEN 1950 AND 2020 THEN 0 ELSE 1 END) ASC, "
+        "source_count DESC, "
+        "(CASE WHEN vod_remarks NOT LIKE '%TC%' AND vod_remarks NOT LIKE '%枪%' "
+        "AND vod_remarks NOT LIKE '%尝鲜%' THEN 1 ELSE 0 END) DESC, "
+        "hot_score DESC, id DESC"
+    ),
+}
+
+WEST_COUNTRIES = (
+    "美国", "英国", "法国", "德国", "西班牙", "意大利", "加拿大", "澳大利亚",
+    "欧美", "俄罗斯", "瑞典", "丹麦", "挪威", "荷兰", "比利时", "波兰",
+    "爱尔兰", "土耳其", "新西兰", "巴西", "墨西哥", "阿根廷",
+)
+AREA_KEYS = ("cn", "hk", "tw", "jp", "kr", "west", "other")
+
+
+def _area_filter_sql(area_filter: str):
+    if not area_filter:
+        return "", []
+    cn_sql = (
+        "(vod_area LIKE '%中国大陆%' OR vod_area LIKE '%大陆%' OR vod_area LIKE '%国产%' "
+        "OR vod_area LIKE '%内地%' OR vod_area = '中国')"
+    )
+    hk_sql = "(vod_area LIKE '%香港%' OR vod_area LIKE '%港台%')"
+    tw_sql = "(vod_area LIKE '%台湾%')"
+    jp_sql = "(vod_area LIKE '%日本%')"
+    kr_sql = "(vod_area LIKE '%韩国%' OR vod_area LIKE '%韩%')"
+    west_sql = "(" + " OR ".join("vod_area LIKE ?" for _ in WEST_COUNTRIES) + ")"
+    west_params = [f"%{c}%" for c in WEST_COUNTRIES]
+    if area_filter == "cn":
+        return cn_sql, []
+    if area_filter == "hk":
+        return hk_sql, []
+    if area_filter == "tw":
+        return tw_sql, []
+    if area_filter == "jp":
+        return jp_sql, []
+    if area_filter == "kr":
+        return kr_sql, []
+    if area_filter in ("west", "us", "eu"):
+        return west_sql, west_params
+    if area_filter == "other":
+        combined = " OR ".join([cn_sql, hk_sql, tw_sql, jp_sql, kr_sql, west_sql])
+        return f"(vod_area != '' AND NOT ({combined}))", west_params
+    return "", []
+
+
+def _year_filter_sql(year_filter: str):
+    if not year_filter:
+        return "", []
+    if re.fullmatch(r"(19|20)\d{2}", year_filter):
+        return "vod_year LIKE ?", [f"{year_filter}%"]
+    if re.fullmatch(r"(19|20)\d{2}-(19|20)\d{2}", year_filter):
+        y1, y2 = year_filter.split("-")
+        lo, hi = int(y1), int(y2)
+        if lo > hi:
+            lo, hi = hi, lo
+        return "CAST(substr(vod_year, 1, 4) AS INTEGER) BETWEEN ? AND ?", [lo, hi]
+    if year_filter == "classic":
+        return "CAST(substr(vod_year, 1, 4) AS INTEGER) BETWEEN 1950 AND 2019", []
+    return "", []
+
+
+def _build_where(base_where, area_filter="", year_filter="", genre_filter="",
+                 use_area=True, use_year=True, use_genre=True):
+    parts = [base_where]
+    params = []
+    if use_area and area_filter:
+        sql, ps = _area_filter_sql(area_filter)
+        if sql:
+            parts.append(sql)
+            params.extend(ps)
+    if use_genre and genre_filter and re.fullmatch(r"[a-z0-9_]+", genre_filter):
+        parts.append("EXISTS (SELECT 1 FROM vod_tags vt WHERE vt.vod_id = vods.id AND vt.tag = ?)")
+        params.append(genre_filter)
+    if use_year and year_filter:
+        sql, ps = _year_filter_sql(year_filter)
+        if sql:
+            parts.append(sql)
+            params.extend(ps)
+    where_sql = " AND ".join(f"({w})" for w in parts)
+    return where_sql, params
+
+
+def _area_key_match(area: str, key: str) -> bool:
+    a = area or ""
+    if key == "cn":
+        return ("中国大陆" in a or "大陆" in a or "国产" in a or "内地" in a or a == "中国")
+    if key == "hk":
+        return ("香港" in a or "港台" in a)
+    if key == "tw":
+        return "台湾" in a
+    if key == "jp":
+        return "日本" in a
+    if key == "kr":
+        return ("韩国" in a or "韩" in a)
+    if key == "west":
+        return any(c in a for c in WEST_COUNTRIES)
+    if key == "other":
+        if not a:
+            return False
+        return not any(_area_key_match(a, k) for k in ("cn", "hk", "tw", "jp", "kr", "west"))
+    return False
+
+
+def compute_facets(conn, t: int, area_filter: str, year_filter: str, genre_filter: str):
+    if t not in CHANNEL_QUERIES:
+        return None
+    base_where, _ = CHANNEL_QUERIES[t]
+    out = {"genre": {}, "area": {}, "year": {}}
+
+    # total under all current filters
+    where_all, params_all = _build_where(base_where, area_filter, year_filter, genre_filter)
+    out["total"] = conn.execute(f"SELECT COUNT(*) FROM vods WHERE {where_all}", params_all).fetchone()[0]
+
+    # genre counts: keep area + year, ignore current genre
+    where_g, params_g = _build_where(base_where, area_filter, year_filter, "", use_genre=False)
+    out["genre"]["__all__"] = conn.execute(f"SELECT COUNT(*) FROM vods WHERE {where_g}", params_g).fetchone()[0]
+    for r in conn.execute(
+        f"SELECT vt.tag AS tag, COUNT(*) AS n FROM vods JOIN vod_tags vt ON vt.vod_id = vods.id "
+        f"WHERE {where_g} GROUP BY vt.tag",
+        params_g,
+    ).fetchall():
+        out["genre"][r["tag"]] = r["n"]
+
+    # area counts: keep genre + year, ignore current area
+    where_a, params_a = _build_where(base_where, "", year_filter, genre_filter, use_area=False)
+    out["area"]["__all__"] = conn.execute(f"SELECT COUNT(*) FROM vods WHERE {where_a}", params_a).fetchone()[0]
+    counts = {k: 0 for k in AREA_KEYS}
+    for r in conn.execute(
+        f"SELECT vod_area, COUNT(*) AS n FROM vods WHERE {where_a} GROUP BY vod_area",
+        params_a,
+    ).fetchall():
+        a = r["vod_area"] or ""
+        if not a:
+            continue
+        for k in AREA_KEYS:
+            if _area_key_match(a, k):
+                counts[k] += r["n"]
+    out["area"].update(counts)
+
+    # year counts: keep genre + area, ignore current year
+    where_y, params_y = _build_where(base_where, area_filter, "", genre_filter, use_year=False)
+    out["year"]["__all__"] = conn.execute(f"SELECT COUNT(*) FROM vods WHERE {where_y}", params_y).fetchone()[0]
+    for r in conn.execute(
+        f"SELECT substr(vod_year, 1, 4) AS y, COUNT(*) AS n FROM vods WHERE {where_y} GROUP BY y",
+        params_y,
+    ).fetchall():
+        y = r["y"] or ""
+        if y.isdigit() and len(y) == 4:
+            out["year"][y] = r["n"]
+    return out
+
+
+def assemble_detail_with_variants(conn, req_ids: List[int], base_url: str) -> List[Dict]:
+    """Return detail items, merging same-core-title dub/edition variants as extra routes."""
+    results: List[Dict] = []
+    for rid in req_ids:
+        base_row = conn.execute("SELECT * FROM vods WHERE id = ?", (rid,)).fetchone()
+        if base_row is None:
+            continue
+        core = base_row["core_title"] or db.core_title(base_row["vod_name"])
+        rows = [base_row]
+        if core:
+            variants = conn.execute(
+                """
+                SELECT * FROM vods
+                WHERE core_title = ? AND cat_id = ? AND id != ?
+                ORDER BY hot_score DESC, source_count DESC, id ASC LIMIT 7
+                """,
+                (core, base_row["cat_id"], rid),
+            ).fetchall()
+            rows.extend(variants)
+        pairs = []
+        for row in rows:
+            its = assemble_vods(conn, [row], base_url, full_routes=True)
+            if its:
+                pairs.append((row, its[0]))
+        if not pairs:
+            continue
+        base_item = pairs[0][1]
+        if len(pairs) > 1:
+            froms: List[str] = []
+            urls: List[str] = []
+            for idx, (row, item) in enumerate(pairs):
+                label = db.extract_version_label(row["vod_name"])
+                if not label:
+                    label = "原版" if idx == 0 else f"版本{idx + 1}"
+                fs = (item.get("vod_play_from") or "").split("$$$")
+                us = (item.get("vod_play_url") or "").split("$$$")
+                for f, u in zip(fs, us):
+                    if not f or not u:
+                        continue
+                    froms.append(f"{label}·{f}")
+                    urls.append(u)
+            base_item["vod_play_from"] = "$$$".join(froms[:12])
+            base_item["vod_play_url"] = "$$$".join(urls[:12])
+        base_item["versions"] = [
+            {
+                "vod_id": row["id"],
+                "vod_name": row["vod_name"],
+                "vod_year": row["vod_year"] or "",
+                "vod_remarks": row["vod_remarks"] or "",
+                "vod_area": row["vod_area"] or "",
+            }
+            for row, _ in pairs
+        ]
+        results.append(base_item)
+    return results
 
 
 # ---------------- HTTP Handler ----------------
@@ -815,6 +1237,7 @@ class TVBoxHandler(BaseHTTPRequestHandler):
         year_filter = (q.get("year", [""])[0] or "").strip().lower()
         area_filter = (q.get("area", [""])[0] or "").strip().lower()
         genre_filter = (q.get("genre", [""])[0] or "").strip().lower()
+        allow_remote = (q.get("remote", ["1"])[0] or "1").strip() != "0"
 
         t = int(t_raw) if t_raw.isdigit() else 0
         pg = max(1, int(pg_raw)) if pg_raw.isdigit() else 1
@@ -835,6 +1258,42 @@ class TVBoxHandler(BaseHTTPRequestHandler):
             finally:
                 conn.close()
             self._send_json({"code": 1, "list": suggs})
+            return
+
+        # 0.5 Facet counts for the TV filter sheet (类型 / 地区 / 年份)
+        if ac == "facets":
+            conn = db.connect_db()
+            try:
+                facets = compute_facets(conn, t, area_filter, year_filter, genre_filter)
+            finally:
+                conn.close()
+            if facets is None:
+                self._send_json({"code": 0, "msg": "unsupported", "total": 0})
+            else:
+                self._send_json({"code": 1, "facets": facets})
+            return
+
+        # 0.6 Search miss / latency log inspection
+        if ac == "search_stats":
+            conn = db.connect_db()
+            try:
+                zero = [dict(r) for r in conn.execute(
+                    "SELECT keyword, COUNT(*) AS n, MAX(ts) AS last_ts FROM search_log "
+                    "WHERE total_hits = 0 GROUP BY keyword ORDER BY n DESC, last_ts DESC LIMIT 50"
+                ).fetchall()]
+                low = [dict(r) for r in conn.execute(
+                    "SELECT keyword, COUNT(*) AS n, MIN(total_hits) AS min_hits, MAX(ts) AS last_ts "
+                    "FROM search_log WHERE total_hits BETWEEN 1 AND 3 "
+                    "GROUP BY keyword ORDER BY n DESC, last_ts DESC LIMIT 50"
+                ).fetchall()]
+                recent = [dict(r) for r in conn.execute(
+                    "SELECT keyword, local_hits, remote_hits, total_hits, elapsed_ms, ts, cached "
+                    "FROM search_log ORDER BY id DESC LIMIT 30"
+                ).fetchall()]
+                total_logs = conn.execute("SELECT COUNT(*) FROM search_log").fetchone()[0]
+            finally:
+                conn.close()
+            self._send_json({"code": 1, "total": total_logs, "zero": zero, "low": low, "recent": recent})
             return
 
         # 1. Detail by single or comma-separated batch IDs
@@ -858,8 +1317,7 @@ class TVBoxHandler(BaseHTTPRequestHandler):
                     r["id"]: r
                     for r in conn.execute(f"SELECT * FROM vods WHERE id IN ({ph})", req_ids).fetchall()
                 }
-                ordered = [rows_map[i] for i in req_ids if i in rows_map]
-                items = assemble_vods(conn, ordered, base_url, full_routes=True)
+                items = assemble_detail_with_variants(conn, req_ids, base_url)
             finally:
                 conn.close()
             self._send_json({
@@ -875,7 +1333,7 @@ class TVBoxHandler(BaseHTTPRequestHandler):
 
         # 2. Keyword search (handles both ac=list&wd= and ac=detail&wd=)
         if wd:
-            self._send_json(perform_search(wd, pg, base_url))
+            self._send_json(perform_search(wd, pg, base_url, allow_remote=allow_remote))
             return
 
         # 3. Home / Class list (ac=list or empty, without category t)
@@ -916,105 +1374,13 @@ class TVBoxHandler(BaseHTTPRequestHandler):
             })
             return
 
-        # 4. Paginated category listing (19 curated hot / main / fine-grained channels)
-        CHANNEL_QUERIES = {
-            10: ("cat_id = 2 AND vod_pic != ''", "hot_score DESC, vod_time DESC, id DESC"),
-            11: ("cat_id = 3 AND vod_pic != ''", "hot_score DESC, vod_time DESC, id DESC"),
-            1:  ("is_kids = 1", "hot_score DESC, rank_score DESC, id DESC"),
-            2:  ("cat_id = 2", "hot_score DESC, source_count DESC, vod_time DESC, id DESC"),
-            3:  ("cat_id = 3", "hot_score DESC, source_count DESC, vod_time DESC, id DESC"),
-            4:  ("cat_id = 4", "hot_score DESC, source_count DESC, vod_time DESC, id DESC"),
-            5:  ("cat_id = 5", "hot_score DESC, source_count DESC, vod_time DESC, id DESC"),
-            6:  ("cat_id = 6", "hot_score DESC, source_count DESC, vod_time DESC, id DESC"),
-            21: ("cat_id = 2 AND sub_type IN ('动作片','战争片')", "hot_score DESC, vod_time DESC, id DESC"),
-            22: ("cat_id = 2 AND sub_type = '喜剧片'", "hot_score DESC, vod_time DESC, id DESC"),
-            23: ("cat_id = 2 AND sub_type IN ('科幻片','奇幻片','冒险片','灾难片')", "hot_score DESC, vod_time DESC, id DESC"),
-            24: ("cat_id = 2 AND sub_type IN ('剧情片','历史片','家庭片')", "hot_score DESC, vod_time DESC, id DESC"),
-            25: ("cat_id = 2 AND sub_type = '爱情片'", "hot_score DESC, vod_time DESC, id DESC"),
-            26: ("cat_id = 2 AND sub_type IN ('恐怖片','惊悚片','悬疑片','犯罪片')", "hot_score DESC, vod_time DESC, id DESC"),
-            27: ("(sub_type = '动画电影' OR (is_kids = 1 AND max_ep <= 2))", "hot_score DESC, vod_time DESC, id DESC"),
-            31: ("cat_id = 3 AND sub_type = '国产剧'", "hot_score DESC, vod_time DESC, id DESC"),
-            32: ("cat_id = 3 AND sub_type = '欧美剧'", "hot_score DESC, vod_time DESC, id DESC"),
-            33: ("cat_id = 3 AND sub_type IN ('韩剧','日剧')", "hot_score DESC, vod_time DESC, id DESC"),
-            34: ("cat_id = 3 AND sub_type = '港台剧'", "hot_score DESC, vod_time DESC, id DESC"),
-        }
-        SORT_SQL = {
-            "hot": "hot_score DESC, source_count DESC, vod_time DESC, id DESC",
-            "new": "vod_time DESC, hot_score DESC, source_count DESC, id DESC",
-            "classic": (
-                "(CASE WHEN CAST(substr(vod_year, 1, 4) AS INTEGER) BETWEEN 1950 AND 2020 THEN 0 ELSE 1 END) ASC, "
-                "source_count DESC, "
-                "(CASE WHEN vod_remarks NOT LIKE '%TC%' AND vod_remarks NOT LIKE '%枪%' "
-                "AND vod_remarks NOT LIKE '%尝鲜%' THEN 1 ELSE 0 END) DESC, "
-                "hot_score DESC, id DESC"
-            ),
-        }
-
-        # Normalized country / region filters used by the TV client filter sheet.
-        area_sql = ""
-        area_params: List = []
-        if area_filter:
-            cn_sql = (
-                "(vod_area LIKE '%中国大陆%' OR vod_area LIKE '%大陆%' OR vod_area LIKE '%国产%' "
-                "OR vod_area LIKE '%内地%' OR vod_area = '中国')"
-            )
-            hk_sql = "(vod_area LIKE '%香港%' OR vod_area LIKE '%港台%')"
-            tw_sql = "(vod_area LIKE '%台湾%')"
-            jp_sql = "(vod_area LIKE '%日本%')"
-            kr_sql = "(vod_area LIKE '%韩国%' OR vod_area LIKE '%韩%')"
-            west_countries = (
-                "美国", "英国", "法国", "德国", "西班牙", "意大利", "加拿大", "澳大利亚",
-                "欧美", "俄罗斯", "瑞典", "丹麦", "挪威", "荷兰", "比利时", "波兰",
-                "爱尔兰", "土耳其", "新西兰", "巴西", "墨西哥", "阿根廷",
-            )
-            west_sql = "(" + " OR ".join("vod_area LIKE ?" for _ in west_countries) + ")"
-            if area_filter == "cn":
-                area_sql, area_params = cn_sql, []
-            elif area_filter == "hk":
-                area_sql, area_params = hk_sql, []
-            elif area_filter == "tw":
-                area_sql, area_params = tw_sql, []
-            elif area_filter == "jp":
-                area_sql, area_params = jp_sql, []
-            elif area_filter == "kr":
-                area_sql, area_params = kr_sql, []
-            elif area_filter in ("west", "us", "eu"):
-                area_sql = west_sql
-                area_params = [f"%{c}%" for c in west_countries]
-            elif area_filter == "other":
-                combined = " OR ".join([cn_sql, hk_sql, tw_sql, jp_sql, kr_sql, west_sql])
-                area_sql = f"(vod_area != '' AND NOT ({combined}))"
-                area_params = [f"%{c}%" for c in west_countries]
-
+        # 4. Paginated category listing (curated hot / main / genre channels)
         conn = db.connect_db()
         try:
             offset = (pg - 1) * PAGE_SIZE
             if t in CHANNEL_QUERIES:
                 base_where, default_order = CHANNEL_QUERIES[t]
-                where_parts = [base_where]
-                params: List = []
-                if area_sql:
-                    where_parts.append(area_sql)
-                    params.extend(area_params)
-                if genre_filter and re.fullmatch(r"[a-z0-9_]+", genre_filter):
-                    where_parts.append(
-                        "EXISTS (SELECT 1 FROM vod_tags vt WHERE vt.vod_id = vods.id AND vt.tag = ?)"
-                    )
-                    params.append(genre_filter)
-                if year_filter:
-                    if re.fullmatch(r"(19|20)\d{2}", year_filter):
-                        where_parts.append("vod_year LIKE ?")
-                        params.append(f"{year_filter}%")
-                    elif re.fullmatch(r"(19|20)\d{2}-(19|20)\d{2}", year_filter):
-                        y1, y2 = year_filter.split("-")
-                        lo, hi = int(y1), int(y2)
-                        if lo > hi:
-                            lo, hi = hi, lo
-                        where_parts.append("CAST(substr(vod_year, 1, 4) AS INTEGER) BETWEEN ? AND ?")
-                        params.extend([lo, hi])
-                    elif year_filter == "classic":
-                        where_parts.append("CAST(substr(vod_year, 1, 4) AS INTEGER) BETWEEN 1950 AND 2019")
-                where_sql = " AND ".join(f"({w})" for w in where_parts)
+                where_sql, params = _build_where(base_where, area_filter, year_filter, genre_filter)
                 order_sql = SORT_SQL.get(sort_mode, default_order)
                 total = conn.execute(f"SELECT COUNT(*) FROM vods WHERE {where_sql}", params).fetchone()[0]
                 rows = conn.execute(
@@ -1023,6 +1389,7 @@ class TVBoxHandler(BaseHTTPRequestHandler):
                 ).fetchall()
                 override_tid = t
             else:
+                area_sql, area_params = _area_filter_sql(area_filter)
                 extra_where = f" WHERE {area_sql}" if area_sql else ""
                 total = conn.execute(f"SELECT COUNT(*) FROM vods{extra_where}", area_params).fetchone()[0]
                 rows = conn.execute(
@@ -1286,6 +1653,7 @@ def main() -> None:
             db.seed_title_index(conn)
             db.sync_vods_to_title_index(conn)
             db.backfill_vod_tags(conn)
+            db.backfill_core_titles(conn)
         finally:
             conn.close()
     except Exception as e:

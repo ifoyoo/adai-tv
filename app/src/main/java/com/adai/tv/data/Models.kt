@@ -35,6 +35,14 @@ data class PlayRoute(
     val episodes: List<PlayEpisode>
 )
 
+data class VodVersion(
+    val id: String,
+    val name: String,
+    val year: String = "",
+    val remarks: String = "",
+    val area: String = ""
+)
+
 data class VodItem(
     val id: String,
     val typeId: Int,
@@ -48,7 +56,15 @@ data class VodItem(
     val director: String = "",
     val content: String = "",
     val time: String = "",
-    val routes: List<PlayRoute> = emptyList()
+    val routes: List<PlayRoute> = emptyList(),
+    val versions: List<VodVersion> = emptyList()
+)
+
+data class FilterFacets(
+    val total: Int,
+    val genres: Map<String, Int>,
+    val areas: Map<String, Int>,
+    val years: Map<String, Int>
 )
 
 data class VodPage(
@@ -56,7 +72,8 @@ data class VodPage(
     val pageCount: Int,
     val total: Int,
     val categories: List<CategoryItem>,
-    val items: List<VodItem>
+    val items: List<VodItem>,
+    val partial: Boolean = false
 )
 
 data class HistoryEntry(

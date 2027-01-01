@@ -49,6 +49,11 @@ try:
 except Exception:
     _HAS_PYPINYIN = False
 
+try:
+    from zhconv import convert as _zh_convert
+except Exception:
+    _zh_convert = None
+
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # Force IPv4 globally (VPS blocks outbound IPv6 to Cloudflare ranges)
@@ -297,6 +302,11 @@ def init_db() -> None:
                 vod_director TEXT DEFAULT '',
                 vod_content  TEXT DEFAULT '',
                 vod_time     TEXT DEFAULT '',
+                vod_sub      TEXT DEFAULT '',
+                vod_en       TEXT DEFAULT '',
+                vod_letter   TEXT DEFAULT '',
+                vod_class    TEXT DEFAULT '',
+                core_title   TEXT DEFAULT '',
                 source_count INTEGER DEFAULT 1,
                 max_ep       INTEGER DEFAULT 1,
                 rank_score   REAL DEFAULT 0,
@@ -355,11 +365,15 @@ def init_db() -> None:
             conn.execute("ALTER TABLE vods ADD COLUMN pinyin_abbr TEXT DEFAULT ''")
         if "pinyin_full" not in cols:
             conn.execute("ALTER TABLE vods ADD COLUMN pinyin_full TEXT DEFAULT ''")
+        for col in ("vod_sub", "vod_en", "vod_letter", "vod_class", "core_title"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE vods ADD COLUMN {col} TEXT DEFAULT ''")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_cat_hot ON vods(cat_id, hot_score DESC, vod_time DESC, id DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_cat_sub ON vods(cat_id, sub_type, hot_score DESC, id DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_py_abbr ON vods(pinyin_abbr)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_py_full ON vods(pinyin_full)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_year ON vods(vod_year)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_vods_core_title ON vods(core_title, cat_id)")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS title_index (
@@ -378,6 +392,31 @@ def init_db() -> None:
                 PRIMARY KEY (vod_id, tag)
             );
             CREATE INDEX IF NOT EXISTS idx_vod_tags_tag ON vod_tags(tag, vod_id);
+            CREATE TABLE IF NOT EXISTS vod_aliases (
+                vod_id      INTEGER NOT NULL,
+                alias       TEXT NOT NULL,
+                norm_alias  TEXT NOT NULL,
+                pinyin_abbr TEXT NOT NULL DEFAULT '',
+                pinyin_full TEXT NOT NULL DEFAULT '',
+                kind        TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (vod_id, norm_alias, kind)
+            );
+            CREATE INDEX IF NOT EXISTS idx_vod_aliases_norm ON vod_aliases(norm_alias);
+            CREATE INDEX IF NOT EXISTS idx_vod_aliases_abbr ON vod_aliases(pinyin_abbr);
+            CREATE INDEX IF NOT EXISTS idx_vod_aliases_full ON vod_aliases(pinyin_full);
+            CREATE TABLE IF NOT EXISTS search_log (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                keyword     TEXT NOT NULL,
+                norm_key    TEXT NOT NULL,
+                ts          INTEGER NOT NULL,
+                local_hits  INTEGER DEFAULT 0,
+                remote_hits INTEGER DEFAULT 0,
+                total_hits  INTEGER DEFAULT 0,
+                elapsed_ms  INTEGER DEFAULT 0,
+                partial     INTEGER DEFAULT 0,
+                cached      INTEGER DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_search_log_ts ON search_log(ts);
             """
         )
         conn.commit()
@@ -399,6 +438,144 @@ def normalize_title(name: str) -> str:
     s = _RE_SUFFIX_NOISE.sub("", s).strip()
     s = _RE_PUNCT.sub("", s).lower()
     return s
+
+
+def to_simplified(text: str) -> str:
+    """Normalize traditional Chinese to simplified when zhconv is available."""
+    s = str(text or "")
+    if not s or _zh_convert is None:
+        return s
+    try:
+        return _zh_convert(s, "zh-cn")
+    except Exception:
+        return s
+
+
+_RE_TRAILING_BRACKET = re.compile(r"[\(\[（【]([^\)\]）】]*)[\)\]）】]\s*$")
+_RE_VERSION_TOKENS = re.compile(
+    r"(?:hd|bd|tc|ts|4k|1080p?|720p?|480p?|超清|高清|标清|蓝光|修复|未删减|完整|加长|删减|精编|"
+    r"导演剪辑|抢先|尝鲜|正片|全集|完结|中字|中文字幕|中英双字|双语|字幕|原声|原音|"
+    r"国语|粤语|普通话|国配|中配|台配|英配|台语|闽南语|听译|纯享|加更|国|粤|台|港|英|日|韩|版|配音)",
+    re.IGNORECASE,
+)
+
+
+def _is_version_tag(text: str) -> bool:
+    t = re.sub(r"\s+", "", str(text or "")).lower()
+    if not t:
+        return False
+    pos = 0
+    while pos < len(t):
+        m = _RE_VERSION_TOKENS.match(t, pos)
+        if not m or m.end() == pos:
+            return False
+        pos = m.end()
+    return True
+
+
+def core_title(name: str) -> str:
+    """Base title used to collapse dubs/editions into one search result group."""
+    s = unicodedata.normalize("NFKC", str(name or "")).strip()
+    changed = True
+    while changed:
+        changed = False
+        m = _RE_TRAILING_BRACKET.search(s)
+        if m and _is_version_tag(m.group(1)):
+            s = s[: m.start()].strip()
+            changed = True
+    s = re.sub(
+        r"[\s\-_.·]*(?:hd|bd|tc|ts|4k|1080p?|720p?|超清|高清|蓝光|国语版?|粤语版?|普通话版?|"
+        r"原声版?|中英双字|中文字幕|中字|双语|正片|完整版?|未删减版?|加长版?|修复版?|纯享版?|加更版?|"
+        r"英文版?|英语版?|原声版?|台配版?|国配版?|中配版?|导演剪辑版?)+$",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    ).strip()
+    return normalize_title(s)
+
+
+def extract_version_label(name: str) -> str:
+    """Return a short human label such as 粤语版 / 国 / 普通话版 for a variant title."""
+    s = unicodedata.normalize("NFKC", str(name or "")).strip()
+    labels = []
+    for m in re.finditer(r"[\(\[（【]([^\)\]）】]*)[\)\]）】]", s):
+        content = m.group(1).strip()
+        if _is_version_tag(content):
+            labels.append(content)
+    if labels:
+        return labels[-1]
+    m = re.search(
+        r"(?:hd|bd|tc|ts|4k|1080p?|720p?|超清|高清|蓝光|国语版?|粤语版?|普通话版?|"
+        r"原声版?|中英双字|中文字幕|中字|双语|正片|完整版?|未删减版?|加长版?|修复版?|纯享版?|加更版?)\s*$",
+        s,
+        flags=re.IGNORECASE,
+    )
+    return m.group(0).strip() if m else ""
+
+
+def split_aliases(vod_sub: str, vod_en: str, title: str) -> List[Tuple[str, str, str, str]]:
+    """Parse vod_sub / vod_en into (alias, norm_alias, pinyin_abbr, pinyin_full)."""
+    raw_parts: List[str] = []
+    for raw in (vod_sub or "", vod_en or ""):
+        for part in re.split(r"[/,，、|;；\n]+", str(raw)):
+            part = part.strip()
+            if not part:
+                continue
+            raw_parts.append(part)
+            # Some sources separate Traditional / Simplified aliases with a space.
+            if re.search(r"[\u4e00-\u9fff]", part) and " " in part:
+                for sp in part.split():
+                    sp = sp.strip()
+                    if len(sp) >= 2:
+                        raw_parts.append(sp)
+    title_norm = normalize_title(title)
+    out: List[Tuple[str, str, str, str]] = []
+    seen = set()
+    for raw in raw_parts:
+        alias = to_simplified(raw).strip()[:120]
+        if len(alias) < 2:
+            continue
+        norm = normalize_title(alias)
+        if not norm or len(norm) > 80 or norm == title_norm or norm in seen:
+            continue
+        seen.add(norm)
+        abbr, full = compute_pinyin(alias)
+        out.append((alias, norm, abbr, full))
+    return out
+
+
+def sync_vod_aliases(
+    conn: sqlite3.Connection,
+    vod_id: int,
+    title: str,
+    vod_sub: str = "",
+    vod_en: str = "",
+) -> List[Tuple[str, str, str, str]]:
+    aliases = split_aliases(vod_sub, vod_en, title)
+    conn.execute("DELETE FROM vod_aliases WHERE vod_id = ?", (vod_id,))
+    for alias, norm, abbr, full in aliases:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO vod_aliases
+                (vod_id, alias, norm_alias, pinyin_abbr, pinyin_full, kind)
+            VALUES (?, ?, ?, ?, ?, 'alias')
+            """,
+            (vod_id, alias, norm, abbr, full),
+        )
+    return aliases
+
+
+def backfill_core_titles(conn: sqlite3.Connection) -> int:
+    rows = conn.execute("SELECT id, vod_name, core_title FROM vods").fetchall()
+    updates = []
+    for r in rows:
+        core = core_title(r["vod_name"])
+        if core != (r["core_title"] or ""):
+            updates.append((core, r["id"]))
+    if updates:
+        with conn:
+            conn.executemany("UPDATE vods SET core_title = ? WHERE id = ?", updates)
+    return len(updates)
 
 
 def compute_pinyin(name: str) -> Tuple[str, str]:
@@ -558,14 +735,25 @@ def query_suggestions(conn: sqlite3.Connection, wd: str, limit: int = 8) -> List
             any_q = f"%{alnum}%"
             rows2 = conn.execute(
                 """
-                SELECT title FROM title_index
+                SELECT title, norm_title, pinyin_full FROM title_index
                 WHERE pinyin_full LIKE ? OR norm_title LIKE ?
                 ORDER BY (pinyin_full LIKE ?) DESC, weight DESC, length(title) ASC
                 LIMIT ?
                 """,
-                (any_q, any_q, pfx, limit * 2),
+                (any_q, any_q, pfx, limit * 6),
             ).fetchall()
-            _collect(rows2)
+            filtered = []
+            for r in rows2:
+                title = r["title"] or ""
+                title_l = title.lower()
+                norm_title = r["norm_title"] or ""
+                full = r["pinyin_full"] or ""
+                word_boundary = re.search(r"(?<![a-z0-9])" + re.escape(alnum), title_l) is not None
+                norm_boundary = re.search(r"(?<![a-z0-9])" + re.escape(alnum), norm_title) is not None
+                pure_cn = not re.search(r"[a-z]", title_l) and alnum in full
+                if word_boundary or norm_boundary or pure_cn:
+                    filtered.append(r)
+            _collect(filtered)
     else:
         pfx = f"{q}%"
         any_q = f"%{q}%"
@@ -1093,8 +1281,9 @@ def compute_tags(
     type_name: str = "",
     sub_type: str = "",
     max_ep: int = 1,
+    vod_class: str = "",
 ) -> List[str]:
-    text = f"{vod_name or ''} {vod_content or ''} {type_name or ''}".lower()
+    text = f"{vod_name or ''} {vod_content or ''} {type_name or ''} {vod_class or ''}".lower()
     tags = set()
     st = sub_type or ""
     tn = type_name or ""
@@ -1137,7 +1326,7 @@ def backfill_vod_tags(conn: sqlite3.Connection) -> int:
     """Recompute editorial tags for all existing vods (idempotent, fast for ~10k rows)."""
     rows = conn.execute(
         """
-        SELECT v.id, v.cat_id, v.vod_name, v.vod_content, v.sub_type, v.max_ep,
+        SELECT v.id, v.cat_id, v.vod_name, v.vod_content, v.sub_type, v.max_ep, v.vod_class,
                COALESCE((SELECT vs.source_type_name FROM vod_sources vs
                          WHERE vs.vod_id = v.id ORDER BY vs.source_priority LIMIT 1), '') AS tn
         FROM vods v
@@ -1147,7 +1336,8 @@ def backfill_vod_tags(conn: sqlite3.Connection) -> int:
         conn.execute("DELETE FROM vod_tags")
         for r in rows:
             tags = compute_tags(
-                r["cat_id"], r["vod_name"], r["vod_content"], r["tn"], r["sub_type"], r["max_ep"]
+                r["cat_id"], r["vod_name"], r["vod_content"], r["tn"], r["sub_type"], r["max_ep"],
+                r["vod_class"] or "",
             )
             conn.executemany(
                 "INSERT OR IGNORE INTO vod_tags (vod_id, tag) VALUES (?, ?)",
@@ -1402,15 +1592,20 @@ def upsert_items(
         vod_director = clean_text(x.get("vod_director"), 100)
         vod_content = clean_text(x.get("vod_content") or x.get("vod_blurb"), 500)
         vod_time = clean_text(x.get("vod_time"), 32)
+        vod_sub = clean_text(x.get("vod_sub"), 300)
+        vod_en = clean_text(x.get("vod_en"), 200)
+        vod_letter = clean_text(x.get("vod_letter"), 16)
+        vod_class = clean_text(x.get("vod_class"), 120)
         remote_id = str(x.get("vod_id", ""))
         py_abbr, py_full = compute_pinyin(vod_name)
-        tags = compute_tags(cat_id, vod_name, vod_content, raw_tn, sub_type, ep_cnt)
+        core = core_title(vod_name)
+        tags = compute_tags(cat_id, vod_name, vod_content, raw_tn, sub_type, ep_cnt, vod_class)
 
         prepared.append((
             mkey, norm, cat_id, sub_type, is_kids, vod_name, vod_pic, vod_remarks,
             vod_year, vod_area, vod_actor, vod_director, vod_content,
             vod_time, py_abbr, py_full, remote_id, raw_tn, play_from, play_url, ep_cnt,
-            tags,
+            tags, vod_sub, vod_en, vod_letter, vod_class, core,
         ))
 
     if not prepared:
@@ -1418,6 +1613,7 @@ def upsert_items(
 
     affected_ids: List[int] = []
     seen_ids = set()
+    extra_title_entries = []
 
     with conn:
         for row in prepared:
@@ -1425,7 +1621,7 @@ def upsert_items(
                 mkey, norm, cat_id, sub_type, is_kids, vod_name, vod_pic, vod_remarks,
                 vod_year, vod_area, vod_actor, vod_director, vod_content,
                 vod_time, py_abbr, py_full, remote_id, raw_tn, play_from, play_url, ep_cnt,
-                tags,
+                tags, vod_sub, vod_en, vod_letter, vod_class, core,
             ) = row
 
             init_rank = compute_rank_score(vod_time, 1, vod_remarks, vod_name, vod_pic, cat_id)
@@ -1434,9 +1630,10 @@ def upsert_items(
                 INSERT INTO vods (
                     merge_key, norm_title, cat_id, sub_type, is_kids, vod_name, vod_pic, vod_remarks,
                     vod_year, vod_area, vod_actor, vod_director, vod_content,
-                    vod_time, source_count, rank_score, pinyin_abbr, pinyin_full, updated_at
+                    vod_time, vod_sub, vod_en, vod_letter, vod_class, core_title,
+                    source_count, rank_score, pinyin_abbr, pinyin_full, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
                 ON CONFLICT(merge_key) DO UPDATE SET
                     is_kids      = CASE WHEN cat_id = 2 THEN 0 ELSE MAX(is_kids, excluded.is_kids) END,
                     sub_type     = CASE WHEN sub_type = '' AND excluded.sub_type != '' THEN excluded.sub_type ELSE sub_type END,
@@ -1451,16 +1648,25 @@ def upsert_items(
                     vod_director = CASE WHEN vod_director = '' AND excluded.vod_director != '' THEN excluded.vod_director ELSE vod_director END,
                     vod_content  = CASE WHEN length(excluded.vod_content) > length(vod_content) THEN excluded.vod_content ELSE vod_content END,
                     vod_time     = CASE WHEN excluded.vod_time > vod_time THEN excluded.vod_time ELSE vod_time END,
+                    vod_sub      = CASE WHEN excluded.vod_sub != '' THEN excluded.vod_sub ELSE vod_sub END,
+                    vod_en       = CASE WHEN excluded.vod_en != '' THEN excluded.vod_en ELSE vod_en END,
+                    vod_letter   = CASE WHEN excluded.vod_letter != '' THEN excluded.vod_letter ELSE vod_letter END,
+                    vod_class    = CASE WHEN excluded.vod_class != '' THEN excluded.vod_class ELSE vod_class END,
+                    core_title   = excluded.core_title,
                     updated_at   = excluded.updated_at
                 """,
                 (
                     mkey, norm, cat_id, sub_type, is_kids, vod_name, vod_pic, vod_remarks,
                     vod_year, vod_area, vod_actor, vod_director, vod_content,
-                    vod_time, init_rank, py_abbr, py_full, now,
+                    vod_time, vod_sub, vod_en, vod_letter, vod_class, core,
+                    init_rank, py_abbr, py_full, now,
                 ),
             )
             vod_id = conn.execute("SELECT id FROM vods WHERE merge_key = ?", (mkey,)).fetchone()["id"]
             _set_vod_tags(conn, vod_id, tags)
+            aliases = sync_vod_aliases(conn, vod_id, vod_name, vod_sub, vod_en)
+            for alias_entry in aliases:
+                extra_title_entries.append((alias_entry[0], raw_tn, 1))
 
             conn.execute(
                 """
@@ -1516,7 +1722,10 @@ def upsert_items(
     # Keep the pinyin autocomplete catalog fresh: anything playable that we have
     # seen (including titles fetched by a keyword search) becomes searchable by initials.
     try:
-        upsert_title_index(conn, [(row[5], row[17], 1) for row in prepared])
+        upsert_title_index(
+            conn,
+            [(row[5], row[17], 1) for row in prepared] + extra_title_entries,
+        )
     except Exception:
         pass
 

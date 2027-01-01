@@ -2,6 +2,7 @@ package com.adai.tv.net
 
 import android.net.Uri
 import com.adai.tv.data.CategoryItem
+import com.adai.tv.data.FilterFacets
 import com.adai.tv.data.LiveChannel
 import com.adai.tv.data.LiveGroup
 import com.adai.tv.data.LiveSource
@@ -12,22 +13,52 @@ import com.adai.tv.data.SuggestItem
 import com.adai.tv.data.TvBoxConfig
 import com.adai.tv.data.VodItem
 import com.adai.tv.data.VodPage
+import com.adai.tv.data.VodVersion
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 object TvBoxApi {
 
-    private fun fetchString(url: String, ua: String = ""): String {
+    private suspend fun fetchString(url: String, ua: String = ""): String {
         val reqBuilder = Request.Builder().url(url)
         if (ua.isNotBlank()) reqBuilder.header("User-Agent", ua)
-        HttpClients.apiClient.newCall(reqBuilder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("HTTP ${resp.code}")
+        val request = reqBuilder.build()
+        val client = HttpClients.apiClient
+        return suspendCancellableCoroutine { cont ->
+            val call = client.newCall(request)
+            cont.invokeOnCancellation {
+                try { call.cancel() } catch (_: Throwable) {}
             }
-            return resp.body?.string().orEmpty().trimStart('\uFEFF').trim()
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        response.use { resp ->
+                            if (!resp.isSuccessful) {
+                                if (cont.isActive) cont.resumeWithException(IllegalStateException("HTTP ${resp.code}"))
+                                return
+                            }
+                            val text = resp.body?.string().orEmpty().trimStart('\uFEFF').trim()
+                            if (cont.isActive) cont.resume(text)
+                        }
+                    } catch (t: Throwable) {
+                        if (cont.isActive) cont.resumeWithException(t)
+                    }
+                }
+            })
         }
     }
 
@@ -158,12 +189,52 @@ object TvBoxApi {
         }
     }
 
-    suspend fun search(site: SiteConfig, keyword: String, page: Int): VodPage = withContext(Dispatchers.IO) {
-        val url = buildApiUrl(
-            site.api,
-            mapOf("ac" to "detail", "wd" to keyword, "pg" to page.toString())
-        )
+    suspend fun search(site: SiteConfig, keyword: String, page: Int, remote: Boolean = true): VodPage = withContext(Dispatchers.IO) {
+        val params = LinkedHashMap<String, String>()
+        params["ac"] = "detail"
+        params["wd"] = keyword
+        params["pg"] = page.toString()
+        if (!remote) params["remote"] = "0"
+        val url = buildApiUrl(site.api, params)
         parseVodPage(extractJsonObject(fetchString(url)))
+    }
+
+    suspend fun fetchFacets(
+        site: SiteConfig,
+        typeId: Int,
+        area: String = "",
+        year: String = "",
+        genre: String = ""
+    ): FilterFacets? = withContext(Dispatchers.IO) {
+        try {
+            val params = LinkedHashMap<String, String>()
+            params["ac"] = "facets"
+            params["t"] = typeId.toString()
+            if (area.isNotEmpty()) params["area"] = area
+            if (year.isNotEmpty()) params["year"] = year
+            if (genre.isNotEmpty()) params["genre"] = genre
+            val obj = extractJsonObject(fetchString(buildApiUrl(site.api, params)))
+            val f = obj.optJSONObject("facets") ?: return@withContext null
+
+            fun readMap(name: String): Map<String, Int> {
+                val out = HashMap<String, Int>()
+                val m = f.optJSONObject(name) ?: return out
+                val keys = m.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    out[k] = m.optInt(k, 0)
+                }
+                return out
+            }
+            FilterFacets(
+                total = f.optInt("total", 0),
+                genres = readMap("genre"),
+                areas = readMap("area"),
+                years = readMap("year")
+            )
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     suspend fun fetchDetail(site: SiteConfig, vodId: String): VodItem? = withContext(Dispatchers.IO) {
@@ -194,6 +265,24 @@ object TvBoxApi {
                 val id = v.optString("vod_id", "").trim()
                 val name = v.optString("vod_name", "").trim()
                 if (id.isEmpty() || name.isEmpty()) continue
+                val versions = ArrayList<VodVersion>()
+                val verArr = v.optJSONArray("versions")
+                if (verArr != null) {
+                    for (j in 0 until verArr.length()) {
+                        val vv = verArr.optJSONObject(j) ?: continue
+                        val vid = vv.optString("vod_id", "").trim()
+                        if (vid.isEmpty()) continue
+                        versions.add(
+                            VodVersion(
+                                id = vid,
+                                name = vv.optString("vod_name", "").trim(),
+                                year = vv.optString("vod_year", "").trim(),
+                                remarks = vv.optString("vod_remarks", "").trim(),
+                                area = vv.optString("vod_area", "").trim()
+                            )
+                        )
+                    }
+                }
                 items.add(
                     VodItem(
                         id = id,
@@ -211,7 +300,8 @@ object TvBoxApi {
                         routes = parseRoutes(
                             v.optString("vod_play_from", ""),
                             v.optString("vod_play_url", "")
-                        )
+                        ),
+                        versions = versions
                     )
                 )
             }
@@ -220,7 +310,7 @@ object TvBoxApi {
         val page = obj.optString("page", "1").toIntOrNull() ?: obj.optInt("page", 1)
         val pageCount = obj.optInt("pagecount", 1).coerceAtLeast(1)
         val total = obj.optInt("total", items.size)
-        return VodPage(page, pageCount, total, cats, items)
+        return VodPage(page, pageCount, total, cats, items, obj.optBoolean("partial", false))
     }
 
     private fun parseRoutes(playFrom: String, playUrl: String): List<PlayRoute> {

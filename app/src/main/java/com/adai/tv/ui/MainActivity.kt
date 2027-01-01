@@ -14,6 +14,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.adai.tv.AdaiApp
 import com.adai.tv.R
 import com.adai.tv.data.CategoryItem
+import com.adai.tv.data.FilterFacets
 import com.adai.tv.data.SiteConfig
 import com.adai.tv.net.PosterLoader
 import com.adai.tv.net.TvBoxApi
@@ -43,6 +44,7 @@ class MainActivity : AppCompatActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var loadJob: Job? = null
     private var loadMoreJob: Job? = null
+    private var facetsJob: Job? = null
 
     private lateinit var tvAppTitle: TextView
     private lateinit var btnSite: TextView
@@ -91,6 +93,11 @@ class MainActivity : AppCompatActivity() {
     private var activeAreaOptions: List<FilterOption> = emptyList()
     private var activeYearOptions: List<FilterOption> = emptyList()
     private var activeSortOptions: List<FilterOption> = emptyList()
+    private var shownGenreOptions: List<FilterOption> = emptyList()
+    private var shownAreaOptions: List<FilterOption> = emptyList()
+    private var shownYearOptions: List<FilterOption> = emptyList()
+    private var shownSortOptions: List<FilterOption> = emptyList()
+    private var currentFacets: FilterFacets? = null
     private var lastFilterButton: View? = null
 
     private var currentPage: Int = 1
@@ -267,37 +274,40 @@ class MainActivity : AppCompatActivity() {
         // Filter sheet rows use chip adapters
         genreAdapter = ChipAdapter { pos, _ ->
             genreAdapter.setSelected(pos)
-            activeGenreOptions.getOrNull(pos)?.let { opt ->
+            shownGenreOptions.getOrNull(pos)?.let { opt ->
                 if (currentGenre != opt.key) {
                     currentGenre = opt.key
                     refreshFilterButtons()
                     loadPage(currentCatId, 1, focusGridTop = false)
+                    refreshFacets()
                 }
             }
         }
         areaAdapter = ChipAdapter { pos, _ ->
             areaAdapter.setSelected(pos)
-            activeAreaOptions.getOrNull(pos)?.let { opt ->
+            shownAreaOptions.getOrNull(pos)?.let { opt ->
                 if (currentArea != opt.key) {
                     currentArea = opt.key
                     refreshFilterButtons()
                     loadPage(currentCatId, 1, focusGridTop = false)
+                    refreshFacets()
                 }
             }
         }
         yearAdapter = ChipAdapter { pos, _ ->
             yearAdapter.setSelected(pos)
-            activeYearOptions.getOrNull(pos)?.let { opt ->
+            shownYearOptions.getOrNull(pos)?.let { opt ->
                 if (currentYear != opt.key) {
                     currentYear = opt.key
                     refreshFilterButtons()
                     loadPage(currentCatId, 1, focusGridTop = false)
+                    refreshFacets()
                 }
             }
         }
         sortAdapter = ChipAdapter { pos, _ ->
             sortAdapter.setSelected(pos)
-            activeSortOptions.getOrNull(pos)?.let { opt ->
+            shownSortOptions.getOrNull(pos)?.let { opt ->
                 if (currentSort != opt.key) {
                     currentSort = opt.key
                     refreshFilterButtons()
@@ -487,16 +497,9 @@ class MainActivity : AppCompatActivity() {
         activeYearOptions = yearOptions
         activeSortOptions = sortOptions
         refreshFilterButtons()
-
-        fun submit(adapter: ChipAdapter, options: List<FilterOption>, selectedKey: String) {
-            val idx = options.indexOfFirst { it.key == selectedKey }.coerceAtLeast(0)
-            adapter.submit(options.map { it.label }, idx)
-        }
-        submit(genreAdapter, activeGenreOptions, currentGenre)
-        submit(areaAdapter, activeAreaOptions, currentArea)
-        submit(yearAdapter, activeYearOptions, currentYear)
-        submit(sortAdapter, activeSortOptions, currentSort)
-
+        currentFacets = null
+        renderFilterSheetOptions()
+        refreshFacets()
         filterOverlay.visibility = View.VISIBLE
         val targetRv = when (focusRow) {
             0 -> rvFilterGenre
@@ -513,6 +516,86 @@ class MainActivity : AppCompatActivity() {
         targetRv.post {
             targetRv.findViewHolderForAdapterPosition(targetAdapter.selectedPos)?.itemView?.requestFocus()
                 ?: btnFilterDone.requestFocus()
+        }
+    }
+
+    private fun facetCountForYear(key: String, years: Map<String, Int>): Int {
+        if (key.isEmpty()) return years["__all__"] ?: 0
+        if (key.matches(Regex("(19|20)\\d{2}"))) return years[key] ?: 0
+        if (key == "classic") {
+            return years.entries.filter { (it.key.toIntOrNull() ?: 0) in 1950..2019 }.sumOf { it.value }
+        }
+        val range = Regex("(19|20)\\d{2}-(19|20)\\d{2}").matchEntire(key)
+        if (range != null) {
+            val (lo, hi) = key.split("-").map { it.toInt() }.let { if (it[0] > it[1]) it[1] to it[0] else it[0] to it[1] }
+            return years.entries.filter { (it.key.toIntOrNull() ?: 0) in lo..hi }.sumOf { it.value }
+        }
+        return 0
+    }
+
+    private fun buildShownOptions(
+        options: List<FilterOption>,
+        selectedKey: String,
+        countFor: (String) -> Int
+    ): List<FilterOption> {
+        val out = ArrayList<FilterOption>()
+        for (opt in options) {
+            val count = countFor(opt.key)
+            // Hide empty options; keep "全部" and the current selection visible.
+            if (opt.key.isEmpty() || count > 0 || opt.key == selectedKey) {
+                out.add(FilterOption(opt.key, "${opt.label} $count"))
+            }
+        }
+        return out
+    }
+
+    private fun renderFilterSheetOptions() {
+        val facets = currentFacets
+        if (facets == null) {
+            shownGenreOptions = activeGenreOptions
+            shownAreaOptions = activeAreaOptions
+            shownYearOptions = activeYearOptions
+            shownSortOptions = activeSortOptions
+        } else {
+            shownGenreOptions = buildShownOptions(activeGenreOptions, currentGenre) { key ->
+                if (key.isEmpty()) facets.genres["__all__"] ?: 0 else facets.genres[key] ?: 0
+            }
+            shownAreaOptions = buildShownOptions(activeAreaOptions, currentArea) { key ->
+                if (key.isEmpty()) facets.areas["__all__"] ?: 0 else facets.areas[key] ?: 0
+            }
+            shownYearOptions = buildShownOptions(activeYearOptions, currentYear) { key ->
+                facetCountForYear(key, facets.years)
+            }
+            shownSortOptions = activeSortOptions
+        }
+        fun submit(adapter: ChipAdapter, options: List<FilterOption>, selectedKey: String) {
+            val idx = options.indexOfFirst { it.key == selectedKey }.coerceAtLeast(0)
+            adapter.submit(options.map { it.label }, idx)
+        }
+        submit(genreAdapter, shownGenreOptions, currentGenre)
+        submit(areaAdapter, shownAreaOptions, currentArea)
+        submit(yearAdapter, shownYearOptions, currentYear)
+        submit(sortAdapter, shownSortOptions, currentSort)
+    }
+
+    private fun refreshFacets() {
+        facetsJob?.cancel()
+        if (currentCatId == 0 || !isAdaiCurated) {
+            currentFacets = null
+            return
+        }
+        val site = AdaiApp.instance.activeSite() ?: return
+        val catId = currentCatId
+        val area = currentArea
+        val year = currentYear
+        val genre = currentGenre
+        facetsJob = scope.launch {
+            val facets = TvBoxApi.fetchFacets(site, catId, area, year, genre)
+            if (catId != currentCatId) return@launch
+            currentFacets = facets
+            if (filterOverlay.visibility == View.VISIBLE) {
+                renderFilterSheetOptions()
+            }
         }
     }
 
@@ -535,6 +618,8 @@ class MainActivity : AppCompatActivity() {
         activeAreaOptions = areaOptions
         activeYearOptions = yearOptions
         activeSortOptions = sortOptions
+        currentFacets = null
+        facetsJob?.cancel()
         filterOverlay.visibility = View.GONE
 
         if (ch.defaultCatId == 0) {
@@ -566,6 +651,7 @@ class MainActivity : AppCompatActivity() {
         val site = AdaiApp.instance.activeSite() ?: return
         loadJob?.cancel()
         loadMoreJob?.cancel()
+        facetsJob?.cancel()
         isLoadingMore = false
         loadMoreFailed = false
         showLoading(true)
@@ -585,6 +671,7 @@ class MainActivity : AppCompatActivity() {
                 activeAreaOptions = areaOptions
                 activeYearOptions = yearOptions
                 activeSortOptions = sortOptions
+                currentFacets = null
                 windowStartPage = 1
                 currentPage = 1
                 totalPages = 1

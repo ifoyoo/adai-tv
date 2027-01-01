@@ -105,6 +105,7 @@ def run_reconcile() -> None:
         merged, total = db.reconcile_db(conn)
         db.sync_vods_to_title_index(conn)
         db.backfill_vod_tags(conn)
+        db.backfill_core_titles(conn)
         log(f"Reconcile done: merged_rogues={merged}, scored_vods={total}")
     finally:
         conn.close()
