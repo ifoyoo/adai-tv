@@ -1,0 +1,1002 @@
+#!/usr/bin/env python3
+"""TVBox MacCMS v10 (type:1) aggregator API + Android 5.1 HTTP image/HLS proxy."""
+
+import base64
+import ctypes
+import concurrent.futures
+import hashlib
+import hmac
+import io
+import ipaddress
+import json
+import math
+import os
+import re
+import signal
+import socket
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Dict, List, Optional, Tuple
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import db
+from PIL import Image, ImageOps
+Image.MAX_IMAGE_PIXELS = 25_000_000
+
+LISTEN_HOST = os.environ.get("TVBOX_HOST", "0.0.0.0")
+LISTEN_PORT = int(os.environ.get("TVBOX_PORT", "8080"))
+PUBLIC_BASE_ENV = os.environ.get("TVBOX_PUBLIC_BASE", "").rstrip("/")
+PAGE_SIZE = max(12, min(60, int(os.environ.get("TVBOX_PAGE_SIZE", "36"))))
+HOME_LIMIT = max(12, min(36, int(os.environ.get("TVBOX_HOME_LIMIT", "24"))))
+PROXY_IMG = os.environ.get("PROXY_IMG", "1") == "1"
+# off | fallback | proxy_first | all
+PROXY_PLAY_MODE = os.environ.get("PROXY_PLAY_MODE", "fallback").strip().lower()
+MAX_DETAIL_ROUTES = max(2, min(12, int(os.environ.get("TVBOX_MAX_ROUTES", "6"))))
+MAX_IMG_BYTES = 8 * 1024 * 1024
+POSTER_MAX_W = int(os.environ.get("TVBOX_POSTER_MAX_W", "260"))
+POSTER_MAX_H = int(os.environ.get("TVBOX_POSTER_MAX_H", "390"))
+POSTER_QUALITY = int(os.environ.get("TVBOX_POSTER_QUALITY", "78"))
+MAX_M3U8_BYTES = 2 * 1024 * 1024
+SEARCH_TTL_SEC = 600
+SEARCH_DEADLINE_SEC = 3.5
+
+START_TIME = int(time.time())
+SECRET_KEY = db.load_secret_key()
+_SOURCES_LOCK = threading.Lock()
+_SOURCES_MTIME = 0.0
+SOURCES = db.load_sources()
+ACTIVE_SOURCE_KEYS = {s["key"] for s in SOURCES}
+RELAY_OK_KEYS = {s["key"] for s in SOURCES if s.get("relay_ok")}
+
+
+def get_sources_snapshot():
+    global _SOURCES_MTIME, SOURCES, ACTIVE_SOURCE_KEYS, RELAY_OK_KEYS
+    try:
+        mt = os.path.getmtime(db.SOURCES_PATH)
+    except OSError:
+        return SOURCES, ACTIVE_SOURCE_KEYS, RELAY_OK_KEYS
+    if mt != _SOURCES_MTIME:
+        with _SOURCES_LOCK:
+            try:
+                mt2 = os.path.getmtime(db.SOURCES_PATH)
+                if mt2 != _SOURCES_MTIME:
+                    new_s = db.load_sources()
+                    if new_s:
+                        SOURCES = new_s
+                        ACTIVE_SOURCE_KEYS = {s["key"] for s in new_s}
+                        RELAY_OK_KEYS = {s["key"] for s in new_s if s.get("relay_ok")}
+                        _SOURCES_MTIME = mt2
+            except Exception:
+                pass
+    return SOURCES, ACTIVE_SOURCE_KEYS, RELAY_OK_KEYS
+
+
+def normalize_request_url(url: str) -> str:
+    p = urllib.parse.urlsplit(url.strip())
+    path = urllib.parse.quote(urllib.parse.unquote(p.path), safe="/:@!$&()*+,;=-._~")
+    query = urllib.parse.quote(urllib.parse.unquote(p.query), safe="=&/:@!$,;+-._~%?")
+    return urllib.parse.urlunsplit((p.scheme, p.netloc, path, query, ""))
+HTTP_SESSION = db.make_http_session(pool_size=32)
+SEARCH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=12)
+PROXY_SEM = threading.BoundedSemaphore(24)
+IMG_DECODE_SEM = threading.BoundedSemaphore(2)
+try:
+    _LIBC = ctypes.CDLL("libc.so.6")
+except Exception:
+    _LIBC = None
+
+_SEARCH_CACHE_LOCK = threading.Lock()
+_SEARCH_CACHE: Dict[str, Tuple[float, List[int]]] = {}
+_DNS_SAFE_CACHE_LOCK = threading.Lock()
+_DNS_SAFE_CACHE: Dict[str, Tuple[float, bool]] = {}
+
+_RE_HLS_URI = re.compile(r'URI="([^"]+)"')
+
+
+# ---------------- Proxy Signing & SSRF Guard ----------------
+
+def sign_url(url: str) -> str:
+    return hmac.new(SECRET_KEY, url.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+
+
+def encode_proxy_url(base_url: str, endpoint: str, target_url: str) -> str:
+    b64 = base64.urlsafe_b64encode(target_url.encode("utf-8")).decode("ascii").rstrip("=")
+    sig = sign_url(target_url)
+    return f"{base_url}/api.php/proxy/{endpoint}?u={b64}&s={sig}"
+
+
+def decode_and_verify_url(u_param: str, s_param: str) -> Optional[str]:
+    if not u_param or not s_param:
+        return None
+    try:
+        pad = "=" * ((4 - len(u_param) % 4) % 4)
+        url = base64.urlsafe_b64decode((u_param + pad).encode("ascii")).decode("utf-8")
+    except Exception:
+        return None
+    expected = sign_url(url)
+    if not hmac.compare_digest(s_param, expected):
+        return None
+    return url
+
+
+def is_safe_public_url(url: str) -> bool:
+    try:
+        p = urllib.parse.urlsplit(url)
+    except Exception:
+        return False
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return False
+    host = p.hostname.lower()
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        return False
+
+    now = time.monotonic()
+    with _DNS_SAFE_CACHE_LOCK:
+        cached = _DNS_SAFE_CACHE.get(host)
+        if cached and now - cached[0] < 300:
+            return cached[1]
+
+    safe = False
+    try:
+        infos = socket.getaddrinfo(host, p.port or (443 if p.scheme == "https" else 80), socket.AF_INET, socket.SOCK_STREAM)
+        ips = {info[4][0] for info in infos}
+        if ips:
+            safe = all(ipaddress.ip_address(ip).is_global for ip in ips)
+    except Exception:
+        safe = False
+
+    with _DNS_SAFE_CACHE_LOCK:
+        if len(_DNS_SAFE_CACHE) > 2000:
+            _DNS_SAFE_CACHE.clear()
+        _DNS_SAFE_CACHE[host] = (now, safe)
+    return safe
+
+
+def safe_get(
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: Tuple[float, float] = (4.0, 12.0),
+    stream: bool = False,
+    max_redirects: int = 5,
+):
+    """Fetch URL with manual redirect following + SSRF validation on every hop."""
+    cur = normalize_request_url(url)
+    req_headers = dict(headers or {})
+    for _ in range(max_redirects + 1):
+        if not is_safe_public_url(cur):
+            return None, cur
+        hop_headers = dict(req_headers)
+        hop_headers.setdefault("User-Agent", db.USER_AGENT)
+        try:
+            resp = HTTP_SESSION.get(cur, headers=hop_headers, timeout=timeout, stream=stream, allow_redirects=False)
+        except Exception:
+            resp = HTTP_SESSION.get(cur, headers=hop_headers, timeout=timeout, stream=stream, allow_redirects=False, verify=False)
+        if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+            nxt = normalize_request_url(urllib.parse.urljoin(cur, resp.headers["Location"]))
+            resp.close()
+            cur = nxt
+            continue
+        return resp, cur
+    return None, cur
+
+
+# ---------------- Play URL & VOD Assembly ----------------
+
+def rewrite_pic(pic: str, base_url: str) -> str:
+    if not pic:
+        return ""
+    if PROXY_IMG and pic.startswith(("http://", "https://")):
+        return encode_proxy_url(base_url, "img", pic)
+    return pic
+
+
+def rewrite_play_block_to_proxy(play_url: str, base_url: str) -> str:
+    out_eps = []
+    for ep in play_url.split("#"):
+        if "$" in ep:
+            name, u = ep.split("$", 1)
+            if u.startswith("https://"):
+                ep_kind = "m3u8" if (".m3u8" in u.lower() or "m3u8" in u.lower()) else "seg"
+                u = encode_proxy_url(base_url, ep_kind, u)
+            out_eps.append(f"{name}${u}")
+        elif ep.startswith("https://"):
+            ep_kind = "m3u8" if ".m3u8" in ep.lower() else "seg"
+            out_eps.append(f"正片${encode_proxy_url(base_url, ep_kind, ep)}")
+    return "#".join(out_eps)
+
+
+def first_episode_url(play_url: str) -> str:
+    first = play_url.split("#", 1)[0]
+    if "$" in first:
+        return first.split("$", 1)[1].strip()
+    return first.strip()
+
+
+def assemble_vods(
+    conn,
+    vod_rows: List,
+    base_url: str,
+    full_routes: bool = True,
+    override_type_id: Optional[int] = None,
+) -> List[Dict]:
+    if not vod_rows:
+        return []
+
+    vod_ids = [r["id"] for r in vod_rows]
+    placeholders = ",".join("?" for _ in vod_ids)
+    if full_routes:
+        src_rows = conn.execute(
+            f"SELECT * FROM vod_sources WHERE vod_id IN ({placeholders})",
+            vod_ids,
+        ).fetchall()
+    else:
+        src_rows = conn.execute(
+            f"SELECT vod_id, source_key, source_name, source_priority, vod_play_from, episode_count, vod_remarks FROM vod_sources WHERE vod_id IN ({placeholders})",
+            vod_ids,
+        ).fetchall()
+    health_map = db.get_source_health_map(conn)
+    now = int(time.time())
+
+    _, active_keys, relay_ok_keys = get_sources_snapshot()
+    by_vod: Dict[int, List] = {}
+    by_vod_all: Dict[int, List] = {}
+    for sr in src_rows:
+        by_vod_all.setdefault(sr["vod_id"], []).append(sr)
+        if sr["source_key"] in active_keys:
+            by_vod.setdefault(sr["vod_id"], []).append(sr)
+
+    items = []
+    for r in vod_rows:
+        vid = r["id"]
+        routes = by_vod.get(vid) or by_vod_all.get(vid, [])
+        if not routes:
+            continue
+
+        max_ep = max((sr["episode_count"] or 1) for sr in routes)
+
+        def sort_key(sr):
+            h = health_map.get(sr["source_key"], {})
+            cooled = 1 if h.get("cooldown_until", 0) > now else 0
+            ep = sr["episode_count"] or 1
+            ep_bucket = 0 if ep >= max_ep * 0.8 else 1
+            return (cooled, ep_bucket, -ep, sr["source_priority"], h.get("avg_latency_ms", 1000))
+
+        routes.sort(key=sort_key)
+
+        dedup_routes = []
+        seen_first_urls = set()
+        limit = MAX_DETAIL_ROUTES if full_routes else 1
+        for sr in routes:
+            if full_routes:
+                fu = first_episode_url(sr["vod_play_url"])
+                if fu in seen_first_urls:
+                    continue
+                seen_first_urls.add(fu)
+            dedup_routes.append(sr)
+            if len(dedup_routes) >= limit:
+                break
+
+        play_froms: List[str] = []
+        play_urls: List[str] = []
+
+        if full_routes and PROXY_PLAY_MODE == "all":
+            for sr in dedup_routes:
+                play_froms.append(sr["vod_play_from"])
+                play_urls.append(rewrite_play_block_to_proxy(sr["vod_play_url"], base_url))
+        elif full_routes and PROXY_PLAY_MODE in ("proxy_first", "fallback"):
+            https_routes = [sr for sr in dedup_routes if "https://" in sr["vod_play_url"]]
+            preferred_relay = [sr for sr in https_routes if sr["source_key"] in relay_ok_keys]
+            other_relay = [sr for sr in https_routes if sr["source_key"] not in relay_ok_keys]
+            relay_picks = (preferred_relay + other_relay)[:2]
+
+            if PROXY_PLAY_MODE == "proxy_first":
+                for sr in relay_picks:
+                    play_froms.append(f"中转-{sr['vod_play_from']}")
+                    play_urls.append(rewrite_play_block_to_proxy(sr["vod_play_url"], base_url))
+                for sr in dedup_routes:
+                    play_froms.append(sr["vod_play_from"])
+                    play_urls.append(sr["vod_play_url"])
+            else:
+                for sr in dedup_routes:
+                    play_froms.append(sr["vod_play_from"])
+                    play_urls.append(sr["vod_play_url"])
+                for sr in relay_picks:
+                    play_froms.append(f"中转-{sr['vod_play_from']}")
+                    play_urls.append(rewrite_play_block_to_proxy(sr["vod_play_url"], base_url))
+        else:
+            for sr in dedup_routes:
+                play_froms.append(sr["vod_play_from"])
+                if full_routes:
+                    play_urls.append(sr["vod_play_url"])
+
+        tid = override_type_id if override_type_id else r["cat_id"]
+        remarks = r["vod_remarks"] or (dedup_routes[0]["vod_remarks"] if dedup_routes else "")
+        if full_routes:
+            items.append({
+                "vod_id": int(vid),
+                "type_id": int(tid),
+                "type_name": db.CAT_NAME_MAP.get(tid, "影视"),
+                "vod_name": r["vod_name"],
+                "vod_pic": rewrite_pic(r["vod_pic"], base_url),
+                "vod_remarks": remarks,
+                "vod_year": r["vod_year"],
+                "vod_area": r["vod_area"],
+                "vod_actor": r["vod_actor"],
+                "vod_director": r["vod_director"],
+                "vod_content": r["vod_content"],
+                "vod_time": r["vod_time"],
+                "vod_play_from": "$$$".join(play_froms),
+                "vod_play_url": "$$$".join(play_urls),
+            })
+        else:
+            items.append({
+                "vod_id": int(vid),
+                "type_id": int(tid),
+                "type_name": db.CAT_NAME_MAP.get(tid, "影视"),
+                "vod_name": r["vod_name"],
+                "vod_pic": rewrite_pic(r["vod_pic"], base_url),
+                "vod_remarks": remarks,
+                "vod_year": r["vod_year"],
+                "vod_time": r["vod_time"],
+                "vod_play_from": "$$$".join(play_froms),
+            })
+
+    return items
+
+
+# ---------------- Live Search + SQLite Write-Through ----------------
+
+def perform_search(wd: str, pg: int, base_url: str) -> Dict:
+    key = wd.strip().lower()
+    now_mono = time.monotonic()
+
+    cached_ids: Optional[List[int]] = None
+    with _SEARCH_CACHE_LOCK:
+        entry = _SEARCH_CACHE.get(key)
+        if entry and now_mono - entry[0] < SEARCH_TTL_SEC:
+            cached_ids = entry[1]
+
+    conn = db.connect_db()
+    try:
+        if cached_ids is None:
+            # 1. Local SQLite hits immediately
+            like_any = f"%{wd}%"
+            like_prefix = f"{wd}%"
+            local_rows = conn.execute(
+                """
+                SELECT id FROM vods
+                WHERE vod_name LIKE ?
+                ORDER BY (vod_name = ?) DESC, (vod_name LIKE ?) DESC,
+                         source_count DESC, vod_time DESC
+                LIMIT 80
+                """,
+                (like_any, wd, like_prefix),
+            ).fetchall()
+            local_ids = [r["id"] for r in local_rows]
+
+            # 2. Fan out to healthy upstream sources with strict global deadline
+            health = db.get_source_health_map(conn)
+            now_ts = int(time.time())
+            cur_sources, _, _ = get_sources_snapshot()
+            active = [s for s in cur_sources if health.get(s["key"], {}).get("cooldown_until", 0) <= now_ts]
+            if not active:
+                active = cur_sources
+
+            def query_one(src: Dict):
+                data, latency_ms = db.fetch_source_json(
+                    HTTP_SESSION, src["api"], {"ac": "detail", "wd": wd, "pg": 1}, timeout=(1.5, 3.0)
+                )
+                return src, data, latency_ms
+
+            futs = [SEARCH_POOL.submit(query_one, s) for s in active]
+            done, _ = concurrent.futures.wait(futs, timeout=SEARCH_DEADLINE_SEC)
+
+            remote_ids: List[int] = []
+            for f in done:
+                try:
+                    src, data, latency_ms = f.result()
+                except Exception:
+                    continue
+                if not data or not isinstance(data.get("list"), list):
+                    with conn:
+                        db.record_source_fail(conn, src["key"])
+                    continue
+                with conn:
+                    db.record_source_ok(conn, src["key"], latency_ms)
+                if data["list"]:
+                    upserted = db.upsert_items(conn, src, data["list"], force_kids=False, allow_unclassified=True)
+                    remote_ids.extend(upserted)
+
+            # 3. Merge & rank all candidate IDs from SQLite so exact matches & multi-source hits rank first
+            all_ids = list(dict.fromkeys(local_ids + remote_ids))
+            if all_ids:
+                ph = ",".join("?" for _ in all_ids)
+                ranked = conn.execute(
+                    f"""
+                    SELECT id FROM vods
+                    WHERE id IN ({ph})
+                    ORDER BY (vod_name = ?) DESC,
+                             (vod_name LIKE ?) DESC,
+                             (vod_name LIKE ?) DESC,
+                             source_count DESC,
+                             vod_time DESC,
+                             id DESC
+                    """,
+                    (*all_ids, wd, like_prefix, like_any),
+                ).fetchall()
+                cached_ids = [r["id"] for r in ranked]
+            else:
+                cached_ids = []
+
+            with _SEARCH_CACHE_LOCK:
+                if len(_SEARCH_CACHE) > 300:
+                    # Drop oldest half
+                    oldest = sorted(_SEARCH_CACHE.items(), key=lambda kv: kv[1][0])[:150]
+                    for k, _ in oldest:
+                        _SEARCH_CACHE.pop(k, None)
+                _SEARCH_CACHE[key] = (now_mono, cached_ids)
+
+        total = len(cached_ids)
+        pagecount = max(1, math.ceil(total / PAGE_SIZE)) if total else 1
+        start = (pg - 1) * PAGE_SIZE
+        page_ids = cached_ids[start : start + PAGE_SIZE]
+
+        if page_ids:
+            ph = ",".join("?" for _ in page_ids)
+            rows_map = {
+                r["id"]: r
+                for r in conn.execute(f"SELECT * FROM vods WHERE id IN ({ph})", page_ids).fetchall()
+            }
+            ordered_rows = [rows_map[i] for i in page_ids if i in rows_map]
+            items = assemble_vods(conn, ordered_rows, base_url, full_routes=False)
+        else:
+            items = []
+
+        return {
+            "code": 1,
+            "msg": "数据列表",
+            "page": pg,
+            "pagecount": pagecount,
+            "limit": str(PAGE_SIZE),
+            "total": total,
+            "list": items,
+        }
+    finally:
+        conn.close()
+
+
+# ---------------- HTTP Handler ----------------
+
+def optimize_poster_bytes(raw: bytes) -> Optional[Tuple[bytes, str]]:
+    """Resize and transcode any poster (PNG/WEBP/huge JPEG) into a lightweight Baseline RGB JPEG for Android 5.1."""
+    with IMG_DECODE_SEM:
+        try:
+            with Image.open(io.BytesIO(raw)) as im:
+                im = ImageOps.exif_transpose(im)
+                if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                    rgba = im.convert("RGBA")
+                    bg = Image.new("RGB", rgba.size, (20, 20, 20))
+                    bg.paste(rgba, mask=rgba.split()[-1])
+                    im = bg
+                elif im.mode != "RGB":
+                    im = im.convert("RGB")
+                im.thumbnail((POSTER_MAX_W, POSTER_MAX_H), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=POSTER_QUALITY, optimize=True, progressive=False)
+                return buf.getvalue(), "image/jpeg"
+        except Exception:
+            return None
+        finally:
+            if _LIBC is not None:
+                try:
+                    _LIBC.malloc_trim(0)
+                except Exception:
+                    pass
+
+
+class TVBoxHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _public_base(self) -> str:
+        if PUBLIC_BASE_ENV:
+            return PUBLIC_BASE_ENV
+        host = (self.headers.get("Host") or "127.0.0.1:8080").strip()
+        return f"http://{host}"
+
+    def _send_json(self, obj: Dict, status: int = 200) -> None:
+        data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_error_text(self, status: int, msg: str) -> None:
+        data = msg.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_HEAD(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path.startswith("/api.php/proxy/img"):
+            q = urllib.parse.parse_qs(parsed.query)
+            target = decode_and_verify_url(q.get("u", [""])[0], q.get("s", [""])[0])
+            if not target or not is_safe_public_url(target):
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    def do_GET(self):
+        try:
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            q = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+
+            if path == "/api.php/health":
+                self._handle_health()
+            elif path == "/api.php/proxy/img":
+                self._handle_proxy_img(q)
+            elif path == "/api.php/proxy/m3u8":
+                self._handle_proxy_m3u8(q)
+            elif path == "/api.php/proxy/seg":
+                self._handle_proxy_seg(q)
+            elif path.startswith("/api.php"):
+                self._handle_vod_api(q)
+            else:
+                self._send_error_text(404, "Not Found")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            try:
+                self._send_json({"code": 0, "msg": str(e)[:120], "list": []}, status=500)
+            except Exception:
+                pass
+
+    def _handle_health(self) -> None:
+        conn = db.connect_db()
+        try:
+            tot = conn.execute("SELECT COUNT(*) FROM vods").fetchone()[0]
+            routes = conn.execute("SELECT COUNT(*) FROM vod_sources").fetchone()[0]
+            kids = conn.execute("SELECT COUNT(*) FROM vods WHERE is_kids = 1").fetchone()[0]
+            cats = {
+                db.CAT_NAME_MAP.get(r[0], str(r[0])): r[1]
+                for r in conn.execute("SELECT cat_id, COUNT(*) FROM vods GROUP BY cat_id").fetchall()
+            }
+            health = db.get_source_health_map(conn)
+        finally:
+            conn.close()
+        self._send_json({
+            "ok": True,
+            "uptime_sec": int(time.time()) - START_TIME,
+            "proxy_img": PROXY_IMG,
+            "proxy_play_mode": PROXY_PLAY_MODE,
+            "page_size": PAGE_SIZE,
+            "total_vods": tot,
+            "total_routes": routes,
+            "kids_count": kids,
+            "categories": cats,
+            "sources_configured": len(get_sources_snapshot()[0]),
+            "source_health": health,
+        })
+
+    def _handle_vod_api(self, q: Dict[str, List[str]]) -> None:
+        ac = (q.get("ac", [""])[0] or "").strip().lower()
+        ids_raw = (q.get("ids", [""])[0] or "").strip()
+        wd = (q.get("wd", [""])[0] or "").strip()
+        t_raw = (q.get("t", [""])[0] or "").strip()
+        pg_raw = (q.get("pg", ["1"])[0] or "1").strip()
+
+        t = int(t_raw) if t_raw.isdigit() else 0
+        pg = max(1, int(pg_raw)) if pg_raw.isdigit() else 1
+        base_url = self._public_base()
+
+        # 1. Detail by single or comma-separated batch IDs
+        if ids_raw:
+            req_ids = []
+            seen = set()
+            for part in ids_raw.split(","):
+                p = part.strip()
+                if p.isdigit():
+                    val = int(p)
+                    if val not in seen:
+                        seen.add(val)
+                        req_ids.append(val)
+            if not req_ids:
+                self._send_json({"code": 1, "msg": "数据列表", "page": 1, "pagecount": 1, "limit": str(PAGE_SIZE), "total": 0, "list": []})
+                return
+            conn = db.connect_db()
+            try:
+                ph = ",".join("?" for _ in req_ids)
+                rows_map = {
+                    r["id"]: r
+                    for r in conn.execute(f"SELECT * FROM vods WHERE id IN ({ph})", req_ids).fetchall()
+                }
+                ordered = [rows_map[i] for i in req_ids if i in rows_map]
+                items = assemble_vods(conn, ordered, base_url, full_routes=True)
+            finally:
+                conn.close()
+            self._send_json({
+                "code": 1,
+                "msg": "数据列表",
+                "page": 1,
+                "pagecount": 1,
+                "limit": str(len(items) or 1),
+                "total": len(items),
+                "list": items,
+            })
+            return
+
+        # 2. Keyword search (handles both ac=list&wd= and ac=detail&wd=)
+        if wd:
+            self._send_json(perform_search(wd, pg, base_url))
+            return
+
+        # 3. Home / Class list (ac=list or empty, without category t)
+        if ac in ("", "list") and t == 0:
+            conn = db.connect_db()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM vods
+                    WHERE vod_pic != '' AND source_count >= 3
+                    ORDER BY hot_score DESC, vod_time DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (HOME_LIMIT,),
+                ).fetchall()
+                if len(rows) < HOME_LIMIT:
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM vods
+                        WHERE vod_pic != ''
+                        ORDER BY rank_score DESC, vod_time DESC, id DESC
+                        LIMIT ?
+                        """,
+                        (HOME_LIMIT,),
+                    ).fetchall()
+                items = assemble_vods(conn, rows, base_url, full_routes=False)
+            finally:
+                conn.close()
+            self._send_json({
+                "code": 1,
+                "msg": "数据列表",
+                "page": 1,
+                "pagecount": 1,
+                "limit": str(len(items)),
+                "total": len(items),
+                "class": [{"type_id": i, "type_pid": 0, "type_name": n} for i, n in db.CATS],
+                "list": items,
+            })
+            return
+
+        # 4. Paginated category listing (19 curated hot / main / fine-grained channels)
+        CHANNEL_QUERIES = {
+            10: ("cat_id = 2 AND vod_pic != ''", "hot_score DESC, vod_time DESC, id DESC"),
+            11: ("cat_id = 3 AND vod_pic != ''", "hot_score DESC, vod_time DESC, id DESC"),
+            1:  ("is_kids = 1", "hot_score DESC, rank_score DESC, id DESC"),
+            2:  ("cat_id = 2", "rank_score DESC, vod_time DESC, id DESC"),
+            3:  ("cat_id = 3", "rank_score DESC, vod_time DESC, id DESC"),
+            4:  ("cat_id = 4", "rank_score DESC, vod_time DESC, id DESC"),
+            5:  ("cat_id = 5", "rank_score DESC, vod_time DESC, id DESC"),
+            6:  ("cat_id = 6", "rank_score DESC, vod_time DESC, id DESC"),
+            21: ("cat_id = 2 AND sub_type IN ('动作片','战争片')", "hot_score DESC, vod_time DESC, id DESC"),
+            22: ("cat_id = 2 AND sub_type = '喜剧片'", "hot_score DESC, vod_time DESC, id DESC"),
+            23: ("cat_id = 2 AND sub_type IN ('科幻片','奇幻片','冒险片','灾难片')", "hot_score DESC, vod_time DESC, id DESC"),
+            24: ("cat_id = 2 AND sub_type IN ('剧情片','历史片','家庭片')", "hot_score DESC, vod_time DESC, id DESC"),
+            25: ("cat_id = 2 AND sub_type = '爱情片'", "hot_score DESC, vod_time DESC, id DESC"),
+            26: ("cat_id = 2 AND sub_type IN ('恐怖片','惊悚片','悬疑片','犯罪片')", "hot_score DESC, vod_time DESC, id DESC"),
+            27: ("(sub_type = '动画电影' OR (is_kids = 1 AND max_ep <= 2))", "hot_score DESC, vod_time DESC, id DESC"),
+            31: ("cat_id = 3 AND sub_type = '国产剧'", "hot_score DESC, vod_time DESC, id DESC"),
+            32: ("cat_id = 3 AND sub_type = '欧美剧'", "hot_score DESC, vod_time DESC, id DESC"),
+            33: ("cat_id = 3 AND sub_type IN ('韩剧','日剧')", "hot_score DESC, vod_time DESC, id DESC"),
+            34: ("cat_id = 3 AND sub_type = '港台剧'", "hot_score DESC, vod_time DESC, id DESC"),
+        }
+        conn = db.connect_db()
+        try:
+            offset = (pg - 1) * PAGE_SIZE
+            if t in CHANNEL_QUERIES:
+                where_sql, order_sql = CHANNEL_QUERIES[t]
+                total = conn.execute(f"SELECT COUNT(*) FROM vods WHERE {where_sql}").fetchone()[0]
+                rows = conn.execute(
+                    f"SELECT * FROM vods WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                    (PAGE_SIZE, offset),
+                ).fetchall()
+                override_tid = t
+            else:
+                total = conn.execute("SELECT COUNT(*) FROM vods").fetchone()[0]
+                rows = conn.execute(
+                    "SELECT * FROM vods ORDER BY hot_score DESC, vod_time DESC, id DESC LIMIT ? OFFSET ?",
+                    (PAGE_SIZE, offset),
+                ).fetchall()
+                override_tid = None
+
+            items = assemble_vods(conn, rows, base_url, full_routes=False, override_type_id=override_tid)
+        finally:
+            conn.close()
+
+        pagecount = max(1, math.ceil(total / PAGE_SIZE)) if total else 1
+        self._send_json({
+            "code": 1,
+            "msg": "数据列表",
+            "page": pg,
+            "pagecount": pagecount,
+            "limit": str(PAGE_SIZE),
+            "total": total,
+            "list": items,
+        })
+
+    # ---------------- Android 5.1 HTTP Proxies ----------------
+
+    def _handle_proxy_img(self, q: Dict[str, List[str]]) -> None:
+        target = decode_and_verify_url(q.get("u", [""])[0], q.get("s", [""])[0])
+        if not target:
+            self._send_error_text(403, "Forbidden")
+            return
+
+        h = hashlib.sha256(target.encode("utf-8")).hexdigest()
+        sub = os.path.join(db.IMG_CACHE_DIR, h[:2])
+        cache_file = os.path.join(sub, h)
+        meta_file = cache_file + ".ct"
+
+        # Serve from disk cache if present
+        if os.path.isfile(cache_file):
+            try:
+                ct = "image/jpeg"
+                if os.path.isfile(meta_file):
+                    with open(meta_file, "r", encoding="utf-8") as mf:
+                        ct = mf.read().strip() or ct
+                with open(cache_file, "rb") as cf:
+                    body = cf.read()
+                self.send_response(200)
+                self.send_header("Content-Type", ct)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "public, max-age=604800")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            except OSError:
+                pass
+
+        if not PROXY_SEM.acquire(timeout=5.0):
+            self._send_error_text(503, "Busy")
+            return
+        try:
+            _ip = urllib.parse.urlsplit(target)
+            resp, _ = safe_get(target, headers={"Accept": "image/*,*/*;q=0.8", "Referer": f"{_ip.scheme}://{_ip.netloc}/"}, timeout=(3.0, 8.0), stream=True)
+            if resp is None:
+                self._send_error_text(403, "Blocked")
+                return
+            try:
+                if resp.status_code != 200:
+                    self._send_error_text(502, f"Upstream {resp.status_code}")
+                    return
+                ct = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip().lower()
+                if not (ct.startswith("image/") or ct == "application/octet-stream"):
+                    self._send_error_text(502, "Invalid image type")
+                    return
+                if ct == "application/octet-stream":
+                    ct = "image/jpeg"
+
+                chunks = []
+                size = 0
+                for chunk in resp.iter_content(chunk_size=16384):
+                    if not chunk:
+                        continue
+                    size += len(chunk)
+                    if size > MAX_IMG_BYTES:
+                        self._send_error_text(413, "Image too large")
+                        return
+                    chunks.append(chunk)
+                raw_body = b"".join(chunks)
+            finally:
+                resp.close()
+
+            opt = optimize_poster_bytes(raw_body)
+            if opt is None:
+                self._send_error_text(502, "Corrupt image")
+                return
+            body, ct = opt
+
+            # Write disk cache atomically
+            try:
+                os.makedirs(sub, exist_ok=True)
+                tmp = f"{cache_file}.{threading.get_ident()}.tmp"
+                with open(tmp, "wb") as tf:
+                    tf.write(body)
+                os.replace(tmp, cache_file)
+                with open(meta_file, "w", encoding="utf-8") as mf:
+                    mf.write(ct)
+            except OSError:
+                pass
+
+            self.send_response(200)
+            self.send_header("Content-Type", ct)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "public, max-age=604800")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        finally:
+            PROXY_SEM.release()
+
+    def _handle_proxy_m3u8(self, q: Dict[str, List[str]]) -> None:
+        target = decode_and_verify_url(q.get("u", [""])[0], q.get("s", [""])[0])
+        if not target:
+            self._send_error_text(403, "Forbidden")
+            return
+        if not PROXY_SEM.acquire(timeout=5.0):
+            self._send_error_text(503, "Busy")
+            return
+        try:
+            resp, final_url = safe_get(target, timeout=(4.0, 12.0), stream=True)
+            if resp is None:
+                self._send_error_text(403, "Blocked")
+                return
+            try:
+                if resp.status_code != 200:
+                    self._send_error_text(502, f"Upstream {resp.status_code}")
+                    return
+
+                ct = (resp.headers.get("Content-Type") or "").lower()
+                # Peek first chunk to confirm whether it's actually an M3U8 playlist
+                it = resp.iter_content(chunk_size=32768)
+                first = next(it, b"")
+                if b"#EXTM3U" not in first[:1024] and "mpegurl" not in ct:
+                    # Direct media stream fallback
+                    self.send_response(200)
+                    self.send_header("Content-Type", resp.headers.get("Content-Type") or "application/octet-stream")
+                    if resp.headers.get("Content-Length"):
+                        self.send_header("Content-Length", resp.headers["Content-Length"])
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    if first:
+                        self.wfile.write(first)
+                    for chunk in it:
+                        if chunk:
+                            self.wfile.write(chunk)
+                    return
+
+                buf = [first]
+                size = len(first)
+                for chunk in it:
+                    if not chunk:
+                        continue
+                    size += len(chunk)
+                    if size > MAX_M3U8_BYTES:
+                        self._send_error_text(413, "Playlist too large")
+                        return
+                    buf.append(chunk)
+                text = b"".join(buf).decode("utf-8", errors="ignore")
+            finally:
+                resp.close()
+
+            base_url = self._public_base()
+            out_lines: List[str] = []
+            next_is_playlist = False
+
+            def rewrite_tag_uri(match):
+                raw_uri = match.group(1)
+                abs_uri = urllib.parse.urljoin(final_url, raw_uri)
+                ep_kind = "m3u8" if ".m3u8" in abs_uri.lower() else "seg"
+                return f'URI="{encode_proxy_url(base_url, ep_kind, abs_uri)}"'
+
+            for raw_line in text.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    out_lines.append("")
+                    continue
+                if line.startswith("#"):
+                    if 'URI="' in line:
+                        line = _RE_HLS_URI.sub(rewrite_tag_uri, line)
+                    next_is_playlist = line.startswith("#EXT-X-STREAM-INF")
+                    out_lines.append(line)
+                    continue
+                abs_u = urllib.parse.urljoin(final_url, line)
+                if next_is_playlist or ".m3u8" in urllib.parse.urlsplit(abs_u).path.lower():
+                    out_lines.append(encode_proxy_url(base_url, "m3u8", abs_u))
+                else:
+                    out_lines.append(encode_proxy_url(base_url, "seg", abs_u))
+                next_is_playlist = False
+
+            body = ("\n".join(out_lines) + "\n").encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        finally:
+            PROXY_SEM.release()
+
+    def _handle_proxy_seg(self, q: Dict[str, List[str]]) -> None:
+        target = decode_and_verify_url(q.get("u", [""])[0], q.get("s", [""])[0])
+        if not target:
+            self._send_error_text(403, "Forbidden")
+            return
+        if not PROXY_SEM.acquire(timeout=8.0):
+            self._send_error_text(503, "Busy")
+            return
+        try:
+            fwd_headers = {}
+            if self.headers.get("Range"):
+                fwd_headers["Range"] = self.headers["Range"]
+            resp, _ = safe_get(target, headers=fwd_headers, timeout=(4.0, 20.0), stream=True)
+            if resp is None:
+                self._send_error_text(403, "Blocked")
+                return
+            try:
+                if resp.status_code not in (200, 206):
+                    self._send_error_text(502, f"Upstream {resp.status_code}")
+                    return
+                self.send_response(resp.status_code)
+                self.send_header("Content-Type", resp.headers.get("Content-Type") or "video/mp2t")
+                for hdr in ("Content-Length", "Content-Range", "Accept-Ranges"):
+                    if resp.headers.get(hdr):
+                        self.send_header(hdr, resp.headers[hdr])
+                self.send_header("Cache-Control", "public, max-age=3600")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for chunk in resp.iter_content(chunk_size=32768):
+                    if chunk:
+                        self.wfile.write(chunk)
+            finally:
+                resp.close()
+        finally:
+            PROXY_SEM.release()
+
+
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 64
+
+
+def main() -> None:
+    db.init_db()
+    server = ReusableThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), TVBoxHandler)
+
+    def _shutdown(signum, frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    print(
+        f"tvbox-agg listening on {LISTEN_HOST}:{LISTEN_PORT} | "
+        f"sources={len(SOURCES)} | page_size={PAGE_SIZE} | "
+        f"proxy_img={PROXY_IMG} | proxy_play={PROXY_PLAY_MODE}",
+        flush=True,
+    )
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

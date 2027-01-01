@@ -1,0 +1,285 @@
+package com.adai.tv.net
+
+import android.net.Uri
+import com.adai.tv.data.CategoryItem
+import com.adai.tv.data.LiveChannel
+import com.adai.tv.data.LiveGroup
+import com.adai.tv.data.LiveSource
+import com.adai.tv.data.PlayEpisode
+import com.adai.tv.data.PlayRoute
+import com.adai.tv.data.SiteConfig
+import com.adai.tv.data.TvBoxConfig
+import com.adai.tv.data.VodItem
+import com.adai.tv.data.VodPage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+
+object TvBoxApi {
+
+    private fun fetchString(url: String, ua: String = ""): String {
+        val reqBuilder = Request.Builder().url(url)
+        if (ua.isNotBlank()) reqBuilder.header("User-Agent", ua)
+        HttpClients.apiClient.newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("HTTP ${resp.code}")
+            }
+            return resp.body?.string().orEmpty().trimStart('\uFEFF').trim()
+        }
+    }
+
+    private fun extractJsonObject(raw: String): JSONObject {
+        val start = raw.indexOf('{')
+        val end = raw.lastIndexOf('}')
+        if (start < 0 || end <= start) {
+            throw IllegalStateException("无效的 JSON 响应")
+        }
+        return JSONObject(raw.substring(start, end + 1))
+    }
+
+    suspend fun loadConfig(configUrl: String): TvBoxConfig = withContext(Dispatchers.IO) {
+        val text = fetchString(configUrl)
+        val obj = extractJsonObject(text)
+
+        val sites = ArrayList<SiteConfig>()
+        val sitesArr = obj.optJSONArray("sites") ?: JSONArray()
+        for (i in 0 until sitesArr.length()) {
+            val s = sitesArr.optJSONObject(i) ?: continue
+            val type = s.optInt("type", -1)
+            val api = s.optString("api", "").trim()
+            if ((type == 1 || type == 0) && api.startsWith("http")) {
+                sites.add(
+                    SiteConfig(
+                        key = s.optString("key", "site_$i"),
+                        name = s.optString("name", "影视站${i + 1}"),
+                        type = type,
+                        api = api,
+                        searchable = s.optInt("searchable", 1) != 0
+                    )
+                )
+            }
+        }
+
+        val lives = ArrayList<LiveSource>()
+        val livesArr = obj.optJSONArray("lives") ?: JSONArray()
+        for (i in 0 until livesArr.length()) {
+            val lv = livesArr.optJSONObject(i) ?: continue
+            val url = lv.optString("url", "").trim()
+            if (url.startsWith("http://") || url.startsWith("https://")) {
+                lives.add(
+                    LiveSource(
+                        name = lv.optString("name", "直播源${i + 1}"),
+                        url = url,
+                        ua = lv.optString("ua", "").trim()
+                    )
+                )
+            }
+        }
+
+        val ads = ArrayList<String>()
+        val adsArr = obj.optJSONArray("ads")
+        if (adsArr != null) {
+            for (i in 0 until adsArr.length()) {
+                val item = adsArr.optString(i, "").trim()
+                if (item.isNotEmpty()) ads.add(item)
+            }
+        }
+        M3u8AdFilter.updateAdDomains(ads)
+
+        TvBoxConfig(sites = sites, lives = lives, ads = ads)
+    }
+
+    private fun buildApiUrl(baseApi: String, params: Map<String, String>): String {
+        val b = Uri.parse(baseApi).buildUpon()
+        for ((k, v) in params) {
+            b.appendQueryParameter(k, v)
+        }
+        return b.build().toString()
+    }
+
+    suspend fun fetchHome(site: SiteConfig): VodPage = withContext(Dispatchers.IO) {
+        val url = buildApiUrl(site.api, mapOf("ac" to "list"))
+        parseVodPage(extractJsonObject(fetchString(url)))
+    }
+
+    suspend fun fetchCategory(site: SiteConfig, typeId: Int, page: Int): VodPage = withContext(Dispatchers.IO) {
+        val url = buildApiUrl(
+            site.api,
+            mapOf("ac" to "detail", "t" to typeId.toString(), "pg" to page.toString())
+        )
+        parseVodPage(extractJsonObject(fetchString(url)))
+    }
+
+    suspend fun search(site: SiteConfig, keyword: String, page: Int): VodPage = withContext(Dispatchers.IO) {
+        val url = buildApiUrl(
+            site.api,
+            mapOf("ac" to "detail", "wd" to keyword, "pg" to page.toString())
+        )
+        parseVodPage(extractJsonObject(fetchString(url)))
+    }
+
+    suspend fun fetchDetail(site: SiteConfig, vodId: String): VodItem? = withContext(Dispatchers.IO) {
+        val url = buildApiUrl(site.api, mapOf("ac" to "detail", "ids" to vodId))
+        val page = parseVodPage(extractJsonObject(fetchString(url)))
+        page.items.firstOrNull()
+    }
+
+    private fun parseVodPage(obj: JSONObject): VodPage {
+        val cats = ArrayList<CategoryItem>()
+        val classArr = obj.optJSONArray("class")
+        if (classArr != null) {
+            for (i in 0 until classArr.length()) {
+                val c = classArr.optJSONObject(i) ?: continue
+                val tid = c.optInt("type_id", -1)
+                val tname = c.optString("type_name", "").trim()
+                if (tid >= 0 && tname.isNotEmpty()) {
+                    cats.add(CategoryItem(tid, tname))
+                }
+            }
+        }
+
+        val items = ArrayList<VodItem>()
+        val listArr = obj.optJSONArray("list")
+        if (listArr != null) {
+            for (i in 0 until listArr.length()) {
+                val v = listArr.optJSONObject(i) ?: continue
+                val id = v.optString("vod_id", "").trim()
+                val name = v.optString("vod_name", "").trim()
+                if (id.isEmpty() || name.isEmpty()) continue
+                items.add(
+                    VodItem(
+                        id = id,
+                        typeId = v.optInt("type_id", 0),
+                        typeName = v.optString("type_name", ""),
+                        name = name,
+                        pic = v.optString("vod_pic", "").trim(),
+                        remarks = v.optString("vod_remarks", "").trim(),
+                        year = v.optString("vod_year", "").trim(),
+                        area = v.optString("vod_area", "").trim(),
+                        actor = v.optString("vod_actor", "").trim(),
+                        director = v.optString("vod_director", "").trim(),
+                        content = cleanHtml(v.optString("vod_content", "")),
+                        time = v.optString("vod_time", "").trim(),
+                        routes = parseRoutes(
+                            v.optString("vod_play_from", ""),
+                            v.optString("vod_play_url", "")
+                        )
+                    )
+                )
+            }
+        }
+
+        val page = obj.optString("page", "1").toIntOrNull() ?: obj.optInt("page", 1)
+        val pageCount = obj.optInt("pagecount", 1).coerceAtLeast(1)
+        val total = obj.optInt("total", items.size)
+        return VodPage(page, pageCount, total, cats, items)
+    }
+
+    private fun parseRoutes(playFrom: String, playUrl: String): List<PlayRoute> {
+        if (playUrl.isBlank()) return emptyList()
+        val froms = playFrom.split("$$$")
+        val urlBlocks = playUrl.split("$$$")
+        val routes = ArrayList<PlayRoute>()
+        for (i in urlBlocks.indices) {
+            val block = urlBlocks[i].trim()
+            if (block.isEmpty()) continue
+            val routeName = froms.getOrNull(i)?.trim().orEmpty().ifEmpty { "线路${i + 1}" }
+            val eps = ArrayList<PlayEpisode>()
+            for (rawEp in block.split("#")) {
+                val ep = rawEp.trim()
+                if (ep.isEmpty()) continue
+                val dollar = ep.indexOf('$')
+                if (dollar > 0) {
+                    val epName = ep.substring(0, dollar).trim().ifEmpty { "正片" }
+                    val epUrl = ep.substring(dollar + 1).trim()
+                    if (epUrl.startsWith("http://") || epUrl.startsWith("https://")) {
+                        eps.add(PlayEpisode(epName, epUrl))
+                    }
+                } else if (ep.startsWith("http://") || ep.startsWith("https://")) {
+                    eps.add(PlayEpisode("正片", ep))
+                }
+            }
+            if (eps.isNotEmpty()) {
+                routes.add(PlayRoute(routeName, eps))
+            }
+        }
+        return routes
+    }
+
+    private fun cleanHtml(raw: String): String {
+        if (raw.isBlank()) return ""
+        return raw.replace(Regex("<[^>]+>"), "")
+            .replace("&nbsp;", " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    suspend fun fetchLiveGroups(source: LiveSource): List<LiveGroup> = withContext(Dispatchers.IO) {
+        val text = fetchString(source.url, source.ua)
+        if (text.contains("#EXTM3U", ignoreCase = true) || text.contains("#EXTINF", ignoreCase = true)) {
+            parseM3u(text)
+        } else {
+            parseGenreTxt(text)
+        }
+    }
+
+    private fun parseM3u(text: String): List<LiveGroup> {
+        val groupMap = LinkedHashMap<String, LinkedHashMap<String, LiveChannel>>()
+        var curGroup = "默认频道"
+        var curName = ""
+        val groupRe = Regex("""group-title="([^"]*)"""")
+
+        for (rawLine in text.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#EXTINF", ignoreCase = true)) {
+                curGroup = groupRe.find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                    .ifEmpty { "默认频道" }
+                val comma = line.lastIndexOf(',')
+                curName = if (comma >= 0) line.substring(comma + 1).trim() else ""
+            } else if (!line.startsWith("#") && (line.startsWith("http://") || line.startsWith("https://"))) {
+                val name = curName.ifEmpty { "频道" }
+                addLiveEntry(groupMap, curGroup, name, line)
+                curName = ""
+            }
+        }
+        return groupMap.map { (g, chMap) -> LiveGroup(g, chMap.values.toList()) }
+    }
+
+    private fun parseGenreTxt(text: String): List<LiveGroup> {
+        val groupMap = LinkedHashMap<String, LinkedHashMap<String, LiveChannel>>()
+        var curGroup = "电视直播"
+        for (rawLine in text.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#")) continue
+            if (line.contains(",#genre#", ignoreCase = true)) {
+                curGroup = line.substringBefore(",#genre#").trim().ifEmpty { "电视直播" }
+                continue
+            }
+            val comma = line.indexOf(',')
+            if (comma <= 0) continue
+            val name = line.substring(0, comma).trim()
+            val urlsPart = line.substring(comma + 1).trim()
+            for (u in urlsPart.split("#")) {
+                val cleanU = u.trim()
+                if (cleanU.startsWith("http://") || cleanU.startsWith("https://")) {
+                    addLiveEntry(groupMap, curGroup, name, cleanU)
+                }
+            }
+        }
+        return groupMap.map { (g, chMap) -> LiveGroup(g, chMap.values.toList()) }
+    }
+
+    private fun addLiveEntry(
+        groupMap: LinkedHashMap<String, LinkedHashMap<String, LiveChannel>>,
+        group: String,
+        name: String,
+        url: String
+    ) {
+        val chMap = groupMap.getOrPut(group) { LinkedHashMap() }
+        val ch = chMap.getOrPut(name) { LiveChannel(name, group, ArrayList()) }
+        if (url !in ch.urls) ch.urls.add(url)
+    }
+}

@@ -1,0 +1,30 @@
+# Gradle & Android build artifacts
+.gradle/
+.kotlin/
+build/
+app/build/
+*.apk
+*.aab
+*.ap_
+local.properties
+
+# Signing secrets (NEVER commit)
+*.jks
+*.keystore
+signing.properties
+
+# IDE & macOS
+.idea/
+*.iml
+.DS_Store
+
+# Python & server runtime data
+__pycache__/
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+secret.key
+cache/
+server/sources.json
+server/sources_pool.json

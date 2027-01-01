@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""Background incremental sync, targeted category backfill, kids harvester, and DB reconciler."""
+
+import argparse
+import concurrent.futures
+import fcntl
+import os
+import sys
+import time
+from typing import Dict, List, Optional, Tuple
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import db
+
+LOCK_PATH = os.path.join(db.DATA_DIR, "sync.lock")
+MAX_IMG_CACHE_BYTES = 250 * 1024 * 1024
+
+
+def log(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def fetch_source_class_info(session, source: Dict) -> Tuple[Dict[str, str], Dict[str, List[int]]]:
+    """Fetch ac=list once to build type_id -> type_name map and targeted category IDs."""
+    data, _ = db.fetch_source_json(session, source["api"], {"ac": "list"}, timeout=(3.0, 6.0))
+    type_map: Dict[str, str] = {}
+    tids: Dict[str, List[int]] = {"movie": [], "drama": [], "doc": [], "kids": [], "variety": [], "anime": []}
+    if not data:
+        return type_map, tids
+    for c in data.get("class", []):
+        tn = str(c.get("type_name") or "").strip()
+        tid = c.get("type_id")
+        if tid is None or not tn:
+            continue
+        type_map[str(tid)] = tn
+        if not (isinstance(tid, int) or str(tid).isdigit()):
+            continue
+        tid_i = int(tid)
+        if any(k in tn for k in db.JUNK_TYPE_KEYWORDS):
+            continue
+        if any(k in tn for k in ("纪录", "记录", "纪实")):
+            tids["doc"].append(tid_i)
+        elif any(k in tn for k in ("少儿", "儿童", "动画片", "动画电影")):
+            tids["kids"].append(tid_i)
+        elif any(k in tn for k in ("动作片", "喜剧片", "科幻片", "悬疑片", "剧情片", "爱情片", "恐怖片", "战争片", "4K电影")):
+            tids["movie"].append(tid_i)
+        elif any(k in tn for k in ("国产剧", "大陆剧", "内地剧", "欧美剧", "韩剧", "韩国剧", "香港剧", "港澳剧", "日剧", "日本剧")):
+            tids["drama"].append(tid_i)
+        elif any(k in tn for k in ("大陆综艺", "日韩综艺", "港台综艺", "欧美综艺")):
+            tids["variety"].append(tid_i)
+        elif any(k in tn for k in ("中国动漫", "国产动漫", "日本动漫", "日韩动漫", "欧美动漫")):
+            tids["anime"].append(tid_i)
+    return type_map, tids
+
+
+def fetch_pages_for_source(
+    session,
+    source: Dict,
+    extra_params: Dict,
+    max_pages: int,
+    force_kids: bool = False,
+    type_map: Optional[Dict[str, str]] = None,
+) -> Tuple[str, int, int, int]:
+    conn = db.connect_db()
+    ok_pages = 0
+    total_saved = 0
+    total_raw = 0
+    try:
+        for pg in range(1, max_pages + 1):
+            params = {"ac": "detail", "pg": pg}
+            params.update(extra_params)
+            data, latency_ms = db.fetch_source_json(session, source["api"], params, timeout=(3.0, 8.0))
+            if not data or not isinstance(data.get("list"), list):
+                with conn:
+                    db.record_source_fail(conn, source["key"])
+                break
+            with conn:
+                db.record_source_ok(conn, source["key"], latency_ms)
+            lst = data["list"]
+            if not lst:
+                break
+            ok_pages += 1
+            total_raw += len(lst)
+            ids = db.upsert_items(
+                conn, source, lst, force_kids=force_kids, allow_unclassified=False, type_map=type_map
+            )
+            total_saved += len(ids)
+
+            try:
+                pc = int(data.get("pagecount") or 0)
+            except Exception:
+                pc = 0
+            if pc and pg >= pc:
+                break
+            time.sleep(0.06)
+    finally:
+        conn.close()
+    return source["key"], ok_pages, total_raw, total_saved
+
+
+def run_reconcile() -> None:
+    conn = db.connect_db()
+    try:
+        merged, total = db.reconcile_db(conn)
+        log(f"Reconcile done: merged_rogues={merged}, scored_vods={total}")
+    finally:
+        conn.close()
+
+
+def run_incremental(max_pages: int = 4, hours: int = 24) -> None:
+    t0 = time.monotonic()
+    sources = db.load_sources()
+    conn = db.connect_db()
+    health = db.get_source_health_map(conn)
+    conn.close()
+    now = int(time.time())
+
+    active = [s for s in sources if health.get(s["key"], {}).get("cooldown_until", 0) <= now]
+    if not active:
+        active = sources
+
+    session = db.make_http_session(pool_size=24)
+    log(f"Incremental sync starting: {len(active)} active sources, h={hours}, max_pages={max_pages}")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        futs = [
+            ex.submit(fetch_pages_for_source, session, s, {"h": hours}, max_pages, False)
+            for s in active
+        ]
+        for s in active[:4]:
+            extra = s.get("extra_tids") or {}
+            for tid in extra.get("kids", [])[:1]:
+                futs.append(ex.submit(fetch_pages_for_source, session, s, {"t": tid, "h": 72}, 2, False))
+            for tid in extra.get("doc", [])[:1]:
+                futs.append(ex.submit(fetch_pages_for_source, session, s, {"t": tid, "h": 72}, 2, False))
+
+        total_saved = 0
+        for f in concurrent.futures.as_completed(futs):
+            try:
+                key, ok_pg, raw_n, saved_n = f.result()
+                total_saved += saved_n
+            except Exception as e:
+                log(f"  worker error: {e}")
+
+    session.close()
+    run_reconcile()
+    log(f"Incremental sync done in {time.monotonic() - t0:.1f}s, saved={total_saved}")
+
+
+def run_kids_harvest(pages_per_kw: int = 1) -> None:
+    t0 = time.monotonic()
+    sources = db.load_sources()
+    keywords = db.load_kids_keywords()
+    session = db.make_http_session(pool_size=24)
+
+    # 1. Dedicated 少儿动漫 category on juliang (and similar)
+    log("Kids harvest phase 1: dedicated kids categories")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        futs = []
+        for s in sources:
+            if s["key"] == "juliang":
+                # 305=少儿动漫 (pure kids), 116=动画片, 306=动画电影 (classified cleanly by db.classify_item!)
+                futs.append(ex.submit(fetch_pages_for_source, session, s, {"t": 305}, 12, True))
+                futs.append(ex.submit(fetch_pages_for_source, session, s, {"t": 116}, 10, False))
+                futs.append(ex.submit(fetch_pages_for_source, session, s, {"t": 306}, 8, False))
+        for f in concurrent.futures.as_completed(futs):
+            try:
+                key, ok_pg, raw_n, saved_n = f.result()
+                log(f"  kids-cat [{key}] pages={ok_pg} raw={raw_n} saved={saved_n}")
+            except Exception as e:
+                log(f"  kids-cat error: {e}")
+
+    # 2. Keyword harvest across top 6 fastest sources (only truly animated/kids items pass!)
+    top_sources = sources[:6]
+    log(f"Kids harvest phase 2: {len(keywords)} keywords x {len(top_sources)} sources")
+
+    def harvest_source(src: Dict) -> Tuple[str, int]:
+        conn = db.connect_db()
+        saved = 0
+        try:
+            for kw in keywords:
+                for pg in range(1, pages_per_kw + 1):
+                    data, latency_ms = db.fetch_source_json(
+                        session, src["api"], {"ac": "detail", "wd": kw, "pg": pg}, timeout=(3.0, 7.0)
+                    )
+                    if not data or not isinstance(data.get("list"), list):
+                        break
+                    with conn:
+                        db.record_source_ok(conn, src["key"], latency_ms)
+                    lst = data["list"]
+                    if not lst:
+                        break
+                    ids = db.upsert_items(conn, src, lst, force_kids=True, allow_unclassified=False)
+                    saved += len(ids)
+                time.sleep(0.04)
+        finally:
+            conn.close()
+        return src["key"], saved
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        for key, saved in ex.map(harvest_source, top_sources):
+            log(f"  kids-kw [{key}] saved={saved}")
+
+    session.close()
+    run_reconcile()
+    log(f"Kids harvest done in {time.monotonic() - t0:.1f}s")
+
+
+def run_init(general_pages: int = 12) -> None:
+    t0 = time.monotonic()
+    sources = db.load_sources()
+    session = db.make_http_session(pool_size=24)
+
+    # Fetch class maps once for all 12 sources
+    log(f"Init backfill phase 0: loading class maps for {len(sources)} sources")
+    class_info: Dict[str, Tuple[Dict[str, str], Dict[str, List[int]]]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        fmap = {ex.submit(fetch_source_class_info, session, s): s["key"] for s in sources}
+        for f in concurrent.futures.as_completed(fmap):
+            k = fmap[f]
+            try:
+                class_info[k] = f.result()
+            except Exception:
+                class_info[k] = ({}, {})
+
+    log(f"Init backfill phase 1: {len(sources)} sources x {general_pages} recent pages")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        futs = [
+            ex.submit(fetch_pages_for_source, session, s, {}, general_pages, False, class_info[s["key"]][0])
+            for s in sources
+        ]
+        for f in concurrent.futures.as_completed(futs):
+            try:
+                key, ok_pg, raw_n, saved_n = f.result()
+                log(f"  general [{key}] pages={ok_pg} raw={raw_n} saved={saved_n}")
+            except Exception as e:
+                log(f"  general error: {e}")
+
+    log("Init backfill phase 2: targeted real-movie, drama, doc, anime & variety enrichment")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        futs = []
+        for s in sources[:8]:
+            tmap, tids = class_info.get(s["key"], ({}, {}))
+            # Real live-action movie subgenres (动作/喜剧/科幻/悬疑/剧情/爱情/恐怖/战争/4K)
+            for tid in tids.get("movie", [])[:6]:
+                futs.append(ex.submit(fetch_pages_for_source, session, s, {"t": tid}, 4, False, tmap))
+            # Real TV drama subgenres
+            for tid in tids.get("drama", [])[:4]:
+                futs.append(ex.submit(fetch_pages_for_source, session, s, {"t": tid}, 3, False, tmap))
+            # Documentaries
+            for tid in tids.get("doc", [])[:2]:
+                futs.append(ex.submit(fetch_pages_for_source, session, s, {"t": tid}, 4, False, tmap))
+            # Variety
+            for tid in tids.get("variety", [])[:2]:
+                futs.append(ex.submit(fetch_pages_for_source, session, s, {"t": tid}, 3, False, tmap))
+            # Anime
+            for tid in tids.get("anime", [])[:2]:
+                futs.append(ex.submit(fetch_pages_for_source, session, s, {"t": tid}, 3, False, tmap))
+
+        done_tasks = 0
+        total_saved = 0
+        for f in concurrent.futures.as_completed(futs):
+            try:
+                _, _, _, saved_n = f.result()
+                total_saved += saved_n
+                done_tasks += 1
+            except Exception as e:
+                log(f"  enrich error: {e}")
+        log(f"  enrich completed: tasks={done_tasks}, total_upserts={total_saved}")
+
+    session.close()
+    run_kids_harvest(pages_per_kw=1)
+    print_stats()
+    log(f"Init backfill completed in {time.monotonic() - t0:.1f}s")
+
+
+def prune_img_cache(max_bytes: int = MAX_IMG_CACHE_BYTES) -> None:
+    if not os.path.isdir(db.IMG_CACHE_DIR):
+        return
+    entries = []
+    total = 0
+    for root, _, files in os.walk(db.IMG_CACHE_DIR):
+        for fn in files:
+            path = os.path.join(root, fn)
+            try:
+                st = os.stat(path)
+                total += st.st_size
+                entries.append((st.st_mtime, st.st_size, path))
+            except OSError:
+                pass
+    if total <= max_bytes:
+        return
+    entries.sort()
+    removed = 0
+    target = int(max_bytes * 0.8)
+    for _, sz, path in entries:
+        if total <= target:
+            break
+        try:
+            os.remove(path)
+            total -= sz
+            removed += 1
+        except OSError:
+            pass
+    log(f"Image cache pruned {removed} files, remaining {total / 1048576:.1f}MB")
+
+
+def print_stats() -> None:
+    conn = db.connect_db()
+    try:
+        tot = conn.execute("SELECT COUNT(*) FROM vods").fetchone()[0]
+        src_tot = conn.execute("SELECT COUNT(*) FROM vod_sources").fetchone()[0]
+        kids = conn.execute("SELECT COUNT(*) FROM vods WHERE is_kids = 1").fetchone()[0]
+        cats = conn.execute("SELECT cat_id, COUNT(*) FROM vods GROUP BY cat_id ORDER BY cat_id").fetchall()
+        cat_str = ", ".join(f"{db.CAT_NAME_MAP.get(r[0], r[0])}={r[1]}" for r in cats)
+        log(f"DB Stats: total_vods={tot}, total_routes={src_tot}, kids(t=1)={kids} | {cat_str}")
+    finally:
+        conn.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="TVBox SQLite background sync")
+    parser.add_argument("--init", action="store_true", help="Initial multi-page backfill + kids harvest")
+    parser.add_argument("--rebuild", action="store_true", help="Wipe & rebuild DB from scratch with latest rules")
+    parser.add_argument("--incremental", action="store_true", help="Incremental recent updates sync")
+    parser.add_argument("--kids", action="store_true", help="Harvest kids cartoons into t=1")
+    parser.add_argument("--reconcile", action="store_true", help="Run majority-consensus DB reconciler only")
+    parser.add_argument("--prune-cache", action="store_true", help="Prune image cache directory")
+    parser.add_argument("--stats", action="store_true", help="Print DB stats")
+    parser.add_argument("--pages", type=int, default=12, help="Pages per source for --init")
+    args = parser.parse_args()
+
+    os.makedirs(db.DATA_DIR, exist_ok=True)
+    if args.rebuild:
+        for ext in ("", "-wal", "-shm"):
+            p = db.DB_PATH + ext
+            if os.path.exists(p):
+                os.remove(p)
+        log("Old DB removed for clean rebuild.")
+
+    db.init_db()
+
+    if args.stats and not (args.init or args.rebuild or args.incremental or args.kids or args.reconcile or args.prune_cache):
+        print_stats()
+        return
+
+    lock_fd = open(LOCK_PATH, "w")
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("Another sync.py instance is already running, exiting.")
+        return
+
+    try:
+        if args.init or args.rebuild:
+            run_init(general_pages=args.pages)
+        if args.incremental:
+            run_incremental()
+            print_stats()
+        if args.kids and not (args.init or args.rebuild):
+            run_kids_harvest()
+            print_stats()
+        if args.reconcile:
+            run_reconcile()
+            print_stats()
+        if args.prune_cache:
+            prune_img_cache()
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        lock_fd.close()
+
+
+if __name__ == "__main__":
+    main()

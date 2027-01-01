@@ -1,0 +1,4 @@
+[
+  {"key": "source_a", "name": "Example Source A", "api": "https://example-a.invalid/api.php/provide/vod/"},
+  {"key": "source_b", "name": "Example Source B", "api": "https://example-b.invalid/api.php/provide/vod/"}
+]

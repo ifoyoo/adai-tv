@@ -1,0 +1,10 @@
+storeFile=../adai-release.jks
+storePassword=CHANGE_ME
+keyAlias=adai
+keyPassword=CHANGE_ME
+
+# Optional: bake a default tvbox.json URL into your personal builds
+# defaultConfigUrl=http://your-server/tvbox.json
+
+# Optional: SSH host alias used by scripts/release.sh to upload the release APK
+# deployHost=my-vps

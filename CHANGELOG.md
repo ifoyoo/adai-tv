@@ -1,0 +1,25 @@
+# Changelog
+
+## v1.2.1
+
+- Unify branding to **阿呆 TV** and externalize personal subscription/deploy defaults via `signing.properties` (`BuildConfig.DEFAULT_CONFIG_URL`).
+- Prevent `PlayerActivity` from overwriting existing bookmarks with `0` while still connecting or before resume seek completes.
+- Add `onPause`/`onResume` lifecycle handling in `LiveActivity` and tighten drawer/HUD/settings layouts for 720p TV screens.
+- Check post-redirect paths in `M3u8AdFilter` and prevent stripped mid-roll `METHOD=NONE` blocks from clobbering active movie AES keys.
+- Replace scroll-idle `notifyDataSetChanged()` with `PosterLoader.resumeLoad()` to eliminate D-pad focus jumps on Android 5.1.
+- Add boundary focusability on pager buttons and one-click retry on `DetailActivity` load errors.
+
+## v1.2.0
+
+- Add smart `M3u8AdFilter` (enabled by default): `tvbox.json` `ads` domain blocklist + HLS `#EXT-X-DISCONTINUITY` ad-block stripping with proxy URL unwrapping, key preservation, live-stream bypass, and 25% safety fuse.
+- Add Settings toggle and JUnit test suite.
+
+## v1.1.0
+
+- Redesign home navigation into 7 primary channels + contextual sub-filter strip for Movie / Drama / Anime.
+- Add Home "Continue Watching" strip, poster scrim & compact badges, 30-episode range tabs, and upgraded player HUD (next episode, skip intro, accelerated seek, resolution badge).
+- Pause low-priority poster decoding while scrolling.
+
+## v1.0.0
+
+- Initial release for Android 5.1+ (API 21) TV boxes: Kotlin + Media3 1.4.1 (12MB buffer cap, HW/SW decode fallback, auto-failover), custom `RGB_565` 8MB-capped `PosterLoader`, TLS 1.2 compatibility, SQLite history/favorites/search, IPTV Live, and optional Python aggregator/proxy server.

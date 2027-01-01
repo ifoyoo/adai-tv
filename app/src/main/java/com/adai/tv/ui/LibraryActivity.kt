@@ -1,0 +1,80 @@
+package com.adai.tv.ui
+
+import android.content.Intent
+import android.os.Bundle
+import android.view.View
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import com.adai.tv.AdaiApp
+import com.adai.tv.R
+import com.adai.tv.net.PosterLoader
+
+class LibraryActivity : AppCompatActivity() {
+
+    private lateinit var rv: RecyclerView
+    private lateinit var tvEmpty: TextView
+    private lateinit var adapter: VodGridAdapter
+    private var isFavorites: Boolean = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_library)
+
+        isFavorites = intent.getStringExtra("mode") == "favorites"
+        findViewById<TextView>(R.id.tvLibTitle).text = if (isFavorites) "我的收藏" else "观看历史"
+        rv = findViewById(R.id.rvLibrary)
+        tvEmpty = findViewById(R.id.tvLibEmpty)
+
+        findViewById<View>(R.id.btnLibBack).setOnClickListener { finish() }
+        findViewById<View>(R.id.btnLibClear).setOnClickListener {
+            if (isFavorites) AdaiApp.instance.store.clearFavorites()
+            else AdaiApp.instance.store.clearHistory()
+            Toast.makeText(this, "已清空", Toast.LENGTH_SHORT).show()
+            reload()
+        }
+
+        adapter = VodGridAdapter { card ->
+            startActivity(
+                Intent(this, DetailActivity::class.java)
+                    .putExtra("vod_id", card.vodId)
+                    .putExtra("vod_name", card.title)
+                    .putExtra("vod_pic", card.pic)
+                    .putExtra("site_key", card.siteKey)
+            )
+        }
+        rv.layoutManager = GridLayoutManager(this, 6)
+        rv.itemAnimator = null
+        rv.setItemViewCacheSize(4)
+        rv.addOnScrollListener(ScrollPauseListener())
+        rv.adapter = adapter
+    }
+
+    override fun onResume() {
+        super.onResume()
+        PosterLoader.setPaused(false)
+        reload()
+    }
+
+    private fun reload() {
+        val store = AdaiApp.instance.store
+        val cards = if (isFavorites) {
+            store.listFavorites().map {
+                CardEntry(it.vodId, it.vodName, it.vodPic, it.vodRemarks, "", it.siteKey)
+            }
+        } else {
+            store.listHistory().map {
+                val sub = if (it.positionMs > 5000L) {
+                    "${it.epName} · ${UiFmt.formatMs(it.positionMs)}"
+                } else {
+                    it.epName
+                }
+                CardEntry(it.vodId, it.vodName, it.vodPic, it.vodRemarks, sub, it.siteKey)
+            }
+        }
+        adapter.submit(cards)
+        tvEmpty.visibility = if (cards.isEmpty()) View.VISIBLE else View.GONE
+    }
+}
