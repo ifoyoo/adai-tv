@@ -10,6 +10,8 @@ import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.ProgressBar
@@ -21,6 +23,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.adai.tv.AdaiApp
 import com.adai.tv.R
+import com.adai.tv.data.SuggestItem
 import com.adai.tv.net.PosterLoader
 import com.adai.tv.net.TvBoxApi
 import kotlinx.coroutines.CoroutineScope
@@ -35,10 +38,10 @@ class SearchActivity : AppCompatActivity() {
     companion object {
         private const val MAX_WINDOW_PAGES = 10
         private const val PREFETCH_THRESHOLD = 8
-        private const val SUGGEST_DEBOUNCE_MS = 90L
-        private const val DEBOUNCE_MS = 320L
+        private const val SUGGEST_DEBOUNCE_MS = 110L
+        private const val DEBOUNCE_MS = 350L
         private const val DEFAULT_HINT =
-            "点左侧拼音首字母即可秒搜（支持联想经典老片）\n例如：GLGS（灌篮高手）、DQMD（地球脉动）、NZ（哪吒）"
+            "按左侧拼音首字母即可快速搜索（支持联想经典老片）\n例如：HSH（黑社会）、GLGS（灌篮高手）、NZ（哪吒）"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -66,7 +69,7 @@ class SearchActivity : AppCompatActivity() {
 
     private lateinit var historyAdapter: ChipAdapter
     private lateinit var hotAdapter: ChipAdapter
-    private lateinit var suggestAdapter: ChipAdapter
+    private lateinit var suggestAdapter: SuggestAdapter
     private lateinit var resultAdapter: VodGridAdapter
 
     private var currentKeyword: String = ""
@@ -82,8 +85,8 @@ class SearchActivity : AppCompatActivity() {
     )
 
     private val hotKeywords = listOf(
-        "灌篮高手", "地球脉动", "哪吒", "流浪地球", "庆余年",
-        "汪汪队", "熊出没", "小猪佩奇", "奥特曼", "甄嬛传"
+        "黑社会", "哪吒之魔童闹海", "流浪地球2", "庆余年", "狂飙",
+        "灌篮高手", "地球脉动", "熊出没", "小猪佩奇", "甄嬛传"
     )
 
     private val debouncedSuggest = Runnable {
@@ -99,6 +102,10 @@ class SearchActivity : AppCompatActivity() {
         val kw = etSearch.text.toString().trim()
         if (kw.isEmpty()) {
             resetSearchResults()
+        } else if (kw.length == 1 && kw[0].code < 128) {
+            // A single initial matches too many titles; wait for 2+ letters and
+            // show live suggestions meanwhile.
+            showTypingHint()
         } else if (kw != currentKeyword) {
             runSearch(kw, 1, recordHistory = false, focusResults = false)
         }
@@ -106,6 +113,7 @@ class SearchActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
         setContentView(R.layout.activity_search)
 
         etSearch = findViewById(R.id.etSearch)
@@ -228,12 +236,12 @@ class SearchActivity : AppCompatActivity() {
         rvHot.adapter = hotAdapter
         hotAdapter.submit(hotKeywords)
 
-        suggestAdapter = ChipAdapter { _, title ->
+        suggestAdapter = SuggestAdapter { _, item ->
             handler.removeCallbacks(debouncedSuggest)
             handler.removeCallbacks(debouncedSearch)
-            setInputText(title)
+            setInputText(item.title)
             suggestSection.visibility = View.GONE
-            runSearch(title, 1, recordHistory = true, focusResults = true)
+            runSearch(item.title, 1, recordHistory = true, focusResults = true)
         }
         rvSuggest.layoutManager = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
         rvSuggest.itemAnimator = null
@@ -256,7 +264,7 @@ class SearchActivity : AppCompatActivity() {
                 )
             }
         )
-        rvResults.layoutManager = GridLayoutManager(this, 4)
+        rvResults.layoutManager = GridLayoutManager(this, 3)
         rvResults.itemAnimator = null
         rvResults.setItemViewCacheSize(4)
         rvResults.addOnScrollListener(ScrollPauseListener())
@@ -271,10 +279,12 @@ class SearchActivity : AppCompatActivity() {
         rvResults.adapter = resultAdapter
 
         refreshHistoryStrip()
-        // Focus keypad 'A' on open so the system IME never pops up uninvited on TV boxes
-        rvKeypad.post {
+        // Focus keypad 'A' on open so the system IME never pops up uninvited on TV boxes.
+        // Wait for layout so the first key holder definitely exists, and dismiss any IME.
+        rvKeypad.postDelayed({
             rvKeypad.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
-        }
+            hideSoftKeyboard()
+        }, 160)
     }
 
     override fun onResume() {
@@ -293,6 +303,14 @@ class SearchActivity : AppCompatActivity() {
         etSearch.setText(text)
         etSearch.setSelection(text.length)
         suppressWatcher = false
+    }
+
+    private fun hideSoftKeyboard() {
+        try {
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.hideSoftInputFromWindow(etSearch.windowToken, 0)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun scheduleLiveSearch() {
@@ -321,6 +339,20 @@ class SearchActivity : AppCompatActivity() {
                 suggestSection.visibility = View.VISIBLE
             }
         }
+    }
+
+    private fun showTypingHint() {
+        searchJob?.cancel()
+        loadMoreJob?.cancel()
+        currentKeyword = ""
+        progress.visibility = View.GONE
+        tvSummary.visibility = View.GONE
+        pagerBar.visibility = View.GONE
+        if (resultAdapter.itemCount > 0) {
+            resultAdapter.submit(emptyList())
+        }
+        tvEmpty.text = "继续输入拼音首字母，右上方会实时联想片名"
+        tvEmpty.visibility = View.VISIBLE
     }
 
     private fun resetSearchResults() {
@@ -387,7 +419,7 @@ class SearchActivity : AppCompatActivity() {
                 progress.visibility = View.GONE
                 totalPages = res.pageCount.coerceAtLeast(1)
                 totalItems = res.total
-                val cards = res.items.map { CardEntry(it.id, it.name, it.pic, it.remarks) }
+                val cards = res.items.map { CardEntry(it.id, it.name, it.pic, it.remarks, sub = vodMeta(it)) }
                 resultAdapter.submit(cards)
                 rvResults.scrollToPosition(0)
                 if (cards.isEmpty()) {
@@ -438,7 +470,7 @@ class SearchActivity : AppCompatActivity() {
                 if (kw != currentKeyword) return@launch
                 totalPages = res.pageCount.coerceAtLeast(nextPage)
                 if (res.total > 0) totalItems = res.total
-                resultAdapter.append(res.items.map { CardEntry(it.id, it.name, it.pic, it.remarks) })
+                resultAdapter.append(res.items.map { CardEntry(it.id, it.name, it.pic, it.remarks, sub = vodMeta(it)) })
                 currentPage = nextPage
                 isLoadingMore = false
                 updateFooterState()

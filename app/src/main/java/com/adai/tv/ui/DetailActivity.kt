@@ -109,7 +109,7 @@ class DetailActivity : AppCompatActivity() {
             val savedPos = if (history != null && history!!.epIndex == realEpIdx) history!!.positionMs else 0L
             launchPlayer(selectedRouteIndex, realEpIdx, savedPos)
         }
-        rvEpisodes.layoutManager = GridLayoutManager(this, 7)
+        rvEpisodes.layoutManager = GridLayoutManager(this, 6)
         rvEpisodes.itemAnimator = null
         rvEpisodes.adapter = epAdapter
 

@@ -45,7 +45,7 @@ class LibraryActivity : AppCompatActivity() {
                     .putExtra("site_key", card.siteKey)
             )
         }
-        rv.layoutManager = GridLayoutManager(this, 6)
+        rv.layoutManager = GridLayoutManager(this, 5)
         rv.itemAnimator = null
         rv.setItemViewCacheSize(4)
         rv.addOnScrollListener(ScrollPauseListener())

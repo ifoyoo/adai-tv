@@ -8,7 +8,7 @@
     <color name="accent_soft">#2638BDF8</color>
     <color name="accent_gold">#FBBF24</color>
     <color name="text_primary">#F8FAFC</color>
-    <color name="text_secondary">#94A3B8</color>
-    <color name="text_muted">#64748B</color>
+    <color name="text_secondary">#B4C0D3</color>
+    <color name="text_muted">#8091A8</color>
     <color name="danger">#F87171</color>
 </resources>

@@ -92,3 +92,11 @@ data class LiveGroup(
     val name: String,
     val channels: List<LiveChannel>
 )
+
+data class SuggestItem(
+    val title: String,
+    val year: String = "",
+    val area: String = "",
+    val typeName: String = "",
+    val pic: String = ""
+)

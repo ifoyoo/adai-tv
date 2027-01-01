@@ -192,14 +192,14 @@ class LocalStore(context: Context) {
         }
         db.insertWithOnConflict("search_history", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         db.execSQL(
-            "DELETE FROM search_history WHERE keyword NOT IN (SELECT keyword FROM search_history ORDER BY updated_at DESC LIMIT 16)"
+            "DELETE FROM search_history WHERE keyword NOT IN (SELECT keyword FROM search_history ORDER BY updated_at DESC LIMIT 24)"
         )
     }
 
     fun listSearchHistory(): List<String> {
         val out = ArrayList<String>()
         dbHelper.readableDatabase.rawQuery(
-            "SELECT keyword FROM search_history ORDER BY updated_at DESC LIMIT 12", null
+            "SELECT keyword FROM search_history ORDER BY updated_at DESC LIMIT 16", null
         ).use { c ->
             while (c.moveToNext()) out.add(c.getString(0))
         }

@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.0
+
+- Overhaul search relevance: strict Pinyin prefix matching for initials/full Pinyin (fixes `HSH` returning unrelated titles such as 《交换生活的我们2》), exact/prefix/contains ladder ranking, curated classics + live title-index sync so 《黑社会》《黑社会2：以和为贵》 are searchable by `HSH`/`heishehui`, and stale/empty-result cache invalidation.
+- Richer autocomplete: `ac=suggest&rich=1` returns title + year/region/type/poster metadata; TV search shows large rich suggestion chips and 3-column poster results.
+- Full category filter architecture across 电影 / 电视剧 / 动漫 / 少儿 / 纪录片 / 综艺: 类型 / 地区 / 年份 / 排序 in a mainstream TV-style filter sheet, with editorial tag indexing (`vod_tags`) and hot/new/classic sorts.
+- Design refresh for 55-inch TVs: larger typography, bigger buttons/chips/keypad, 5-column home grid, redesigned search layout with spacious keypad, and scaled detail/player/live/library/settings screens.
+
 ## v1.5.0
 
 - Redesign category navigation into clean orthogonal filters: pure genres on the left (`全部` + subgenres) paired with compact **Sort (`热门 / 最新 / 经典`)** and **Year (`全部 / 2026 / 2025 / 2024 / 2020-23 / 经典老片`)** cycle pills on the right.

@@ -8,6 +8,7 @@ import com.adai.tv.data.LiveSource
 import com.adai.tv.data.PlayEpisode
 import com.adai.tv.data.PlayRoute
 import com.adai.tv.data.SiteConfig
+import com.adai.tv.data.SuggestItem
 import com.adai.tv.data.TvBoxConfig
 import com.adai.tv.data.VodItem
 import com.adai.tv.data.VodPage
@@ -109,7 +110,9 @@ object TvBoxApi {
         typeId: Int,
         page: Int,
         sort: String = "",
-        year: String = ""
+        year: String = "",
+        area: String = "",
+        genre: String = ""
     ): VodPage = withContext(Dispatchers.IO) {
         val params = LinkedHashMap<String, String>()
         params["ac"] = "detail"
@@ -117,19 +120,37 @@ object TvBoxApi {
         params["pg"] = page.toString()
         if (sort.isNotEmpty()) params["sort"] = sort
         if (year.isNotEmpty()) params["year"] = year
+        if (area.isNotEmpty()) params["area"] = area
+        if (genre.isNotEmpty()) params["genre"] = genre
         val url = buildApiUrl(site.api, params)
         parseVodPage(extractJsonObject(fetchString(url)))
     }
 
-    suspend fun fetchSuggestions(site: SiteConfig, keyword: String): List<String> = withContext(Dispatchers.IO) {
+    suspend fun fetchSuggestions(site: SiteConfig, keyword: String): List<SuggestItem> = withContext(Dispatchers.IO) {
         try {
-            val url = buildApiUrl(site.api, mapOf("ac" to "suggest", "wd" to keyword))
+            val url = buildApiUrl(site.api, mapOf("ac" to "suggest", "wd" to keyword, "rich" to "1"))
             val obj = extractJsonObject(fetchString(url))
             val arr = obj.optJSONArray("list") ?: return@withContext emptyList()
-            val out = ArrayList<String>(arr.length())
+            val out = ArrayList<SuggestItem>(arr.length())
             for (i in 0 until arr.length()) {
-                val s = arr.optString(i, "").trim()
-                if (s.isNotEmpty()) out.add(s)
+                val raw = arr.opt(i)
+                if (raw is JSONObject) {
+                    val title = raw.optString("title", "").trim()
+                    if (title.isNotEmpty()) {
+                        out.add(
+                            SuggestItem(
+                                title = title,
+                                year = raw.optString("year", "").trim(),
+                                area = raw.optString("area", "").trim(),
+                                typeName = raw.optString("type", "").trim(),
+                                pic = raw.optString("vod_pic", "").trim()
+                            )
+                        )
+                    }
+                } else {
+                    val s = raw?.toString()?.trim().orEmpty()
+                    if (s.isNotEmpty()) out.add(SuggestItem(s))
+                }
             }
             out
         } catch (_: Throwable) {

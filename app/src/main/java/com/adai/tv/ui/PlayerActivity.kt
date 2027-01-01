@@ -408,7 +408,7 @@ class PlayerActivity : AppCompatActivity() {
         if (episodes) {
             val route = v.routes.getOrNull(routeIdx) ?: return
             tvSideTitle.text = "选集 · ${route.name}（${route.episodes.size}集）"
-            rvSideList.layoutManager = GridLayoutManager(this, 3)
+            rvSideList.layoutManager = GridLayoutManager(this, 2)
             val adp = ChipAdapter { idx, _ ->
                 sideDrawer.visibility = View.GONE
                 epIdx = idx

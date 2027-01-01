@@ -103,6 +103,8 @@ def run_reconcile() -> None:
     conn = db.connect_db()
     try:
         merged, total = db.reconcile_db(conn)
+        db.sync_vods_to_title_index(conn)
+        db.backfill_vod_tags(conn)
         log(f"Reconcile done: merged_rogues={merged}, scored_vods={total}")
     finally:
         conn.close()
@@ -255,16 +257,18 @@ def run_index_titles(max_pages_per_source: int = 1200) -> None:
     """Fast metadata-only (ac=list) crawl to populate 50k-100k clean titles into title_index."""
     t0 = time.monotonic()
     sources = db.load_sources()
-    # Pick the 2 fastest broad sources (lowest avg latency or top priority)
+    # Pick the 4 fastest broad sources (lowest avg latency or top priority).
+    # Two was too narrow: hot classics like 《黑社会》 were missing from autocomplete.
     conn = db.connect_db()
     health = db.get_source_health_map(conn)
+    db.seed_title_index(conn)
     db.sync_vods_to_title_index(conn)
     conn.close()
 
     ranked_sources = sorted(
         sources,
         key=lambda s: (health.get(s["key"], {}).get("avg_latency_ms", 999), s["priority"]),
-    )[:2]
+    )[:4]
     session = db.make_http_session(pool_size=24)
     log(f"Title index sweep starting: {[s['key'] for s in ranked_sources]}, max_pages={max_pages_per_source}")
 

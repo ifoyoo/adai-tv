@@ -3,7 +3,7 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/bg_root"
-    android:padding="24dp">
+    android:padding="30dp">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -12,7 +12,7 @@
 
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="44dp"
+            android:layout_height="56dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
@@ -22,134 +22,46 @@
                 android:layout_weight="1"
                 android:text="系统设置（Android 5.1 轻量专版）"
                 android:textColor="@color/accent"
-                android:textSize="20sp"
+                android:textSize="26sp"
                 android:textStyle="bold" />
 
             <TextView
                 android:id="@+id/btnSetBack"
                 android:layout_width="wrap_content"
-                android:layout_height="36dp"
+                android:layout_height="46dp"
                 android:background="@drawable/bg_focus_pill"
                 android:clickable="true"
                 android:focusable="true"
                 android:gravity="center"
-                android:paddingLeft="18dp"
-                android:paddingRight="18dp"
+                android:paddingLeft="24dp"
+                android:paddingRight="24dp"
                 android:text="返回"
                 android:textColor="@color/text_pill_selector"
-                android:textSize="14sp" />
+                android:textSize="18sp" />
         </LinearLayout>
 
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
+            android:layout_marginTop="20dp"
             android:text="TVBox 订阅地址（支持任意标准 tvbox.json）："
             android:textColor="@color/text_secondary"
-            android:textSize="14sp" />
+            android:textSize="18sp" />
 
         <EditText
             android:id="@+id/etConfigUrl"
             android:layout_width="match_parent"
-            android:layout_height="44dp"
-            android:layout_marginTop="6dp"
+            android:layout_height="56dp"
+            android:layout_marginTop="8dp"
             android:background="@drawable/bg_focus_card"
             android:hint="http://your-server/tvbox.json"
             android:inputType="textUri"
-            android:paddingLeft="14dp"
-            android:paddingRight="14dp"
+            android:paddingLeft="18dp"
+            android:paddingRight="18dp"
             android:singleLine="true"
             android:textColor="@color/text_primary"
             android:textColorHint="@color/text_muted"
-            android:textSize="14sp" />
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:orientation="horizontal">
-
-            <TextView
-                android:id="@+id/btnSaveUrl"
-                android:layout_width="wrap_content"
-                android:layout_height="38dp"
-                android:background="@drawable/bg_focus_pill"
-                android:clickable="true"
-                android:focusable="true"
-                android:gravity="center"
-                android:paddingLeft="20dp"
-                android:paddingRight="20dp"
-                android:text="保存并重新加载订阅"
-                android:textColor="@color/text_pill_selector"
-                android:textSize="14sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/btnResetUrl"
-                android:layout_width="wrap_content"
-                android:layout_height="38dp"
-                android:layout_marginLeft="12dp"
-                android:background="@drawable/bg_focus_pill"
-                android:clickable="true"
-                android:focusable="true"
-                android:gravity="center"
-                android:paddingLeft="18dp"
-                android:paddingRight="18dp"
-                android:text="恢复默认订阅"
-                android:textColor="@color/text_pill_selector"
-                android:textSize="14sp" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
-            android:orientation="horizontal">
-
-            <TextView
-                android:id="@+id/btnToggleDecode"
-                android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:background="@drawable/bg_focus_pill"
-                android:clickable="true"
-                android:focusable="true"
-                android:gravity="center"
-                android:paddingLeft="16dp"
-                android:paddingRight="16dp"
-                android:text="解码：硬解优先"
-                android:textColor="@color/text_pill_selector"
-                android:textSize="14sp" />
-
-            <TextView
-                android:id="@+id/btnToggleAspect"
-                android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:layout_marginLeft="10dp"
-                android:background="@drawable/bg_focus_pill"
-                android:clickable="true"
-                android:focusable="true"
-                android:gravity="center"
-                android:paddingLeft="16dp"
-                android:paddingRight="16dp"
-                android:text="画面：自适应"
-                android:textColor="@color/text_pill_selector"
-                android:textSize="14sp" />
-
-            <TextView
-                android:id="@+id/btnToggleAdFilter"
-                android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:layout_marginLeft="10dp"
-                android:background="@drawable/bg_focus_pill"
-                android:clickable="true"
-                android:focusable="true"
-                android:gravity="center"
-                android:paddingLeft="16dp"
-                android:paddingRight="16dp"
-                android:text="智能去广告：已开启"
-                android:textColor="@color/text_pill_selector"
-                android:textSize="14sp" />
-        </LinearLayout>
+            android:textSize="18sp" />
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -158,47 +70,135 @@
             android:orientation="horizontal">
 
             <TextView
-                android:id="@+id/btnClearCache"
+                android:id="@+id/btnSaveUrl"
                 android:layout_width="wrap_content"
-                android:layout_height="40dp"
+                android:layout_height="48dp"
                 android:background="@drawable/bg_focus_pill"
                 android:clickable="true"
                 android:focusable="true"
                 android:gravity="center"
-                android:paddingLeft="16dp"
-                android:paddingRight="16dp"
+                android:paddingLeft="24dp"
+                android:paddingRight="24dp"
+                android:text="保存并重新加载订阅"
+                android:textColor="@color/text_pill_selector"
+                android:textSize="18sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnResetUrl"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:layout_marginLeft="14dp"
+                android:background="@drawable/bg_focus_pill"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingLeft="22dp"
+                android:paddingRight="22dp"
+                android:text="恢复默认订阅"
+                android:textColor="@color/text_pill_selector"
+                android:textSize="18sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="22dp"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/btnToggleDecode"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:background="@drawable/bg_focus_pill"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingLeft="20dp"
+                android:paddingRight="20dp"
+                android:text="解码：硬解优先"
+                android:textColor="@color/text_pill_selector"
+                android:textSize="18sp" />
+
+            <TextView
+                android:id="@+id/btnToggleAspect"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:layout_marginLeft="12dp"
+                android:background="@drawable/bg_focus_pill"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingLeft="20dp"
+                android:paddingRight="20dp"
+                android:text="画面：自适应"
+                android:textColor="@color/text_pill_selector"
+                android:textSize="18sp" />
+
+            <TextView
+                android:id="@+id/btnToggleAdFilter"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:layout_marginLeft="12dp"
+                android:background="@drawable/bg_focus_pill"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingLeft="20dp"
+                android:paddingRight="20dp"
+                android:text="智能去广告：已开启"
+                android:textColor="@color/text_pill_selector"
+                android:textSize="18sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/btnClearCache"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:background="@drawable/bg_focus_pill"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingLeft="20dp"
+                android:paddingRight="20dp"
                 android:text="清理海报缓存"
                 android:textColor="@color/text_pill_selector"
-                android:textSize="14sp" />
+                android:textSize="18sp" />
 
             <TextView
                 android:id="@+id/btnSwitchSite"
                 android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:layout_marginLeft="10dp"
+                android:layout_height="48dp"
+                android:layout_marginLeft="12dp"
                 android:background="@drawable/bg_focus_pill"
                 android:clickable="true"
                 android:ellipsize="end"
                 android:focusable="true"
                 android:gravity="center"
-                android:maxWidth="280dp"
-                android:paddingLeft="16dp"
-                android:paddingRight="16dp"
+                android:maxWidth="330dp"
+                android:paddingLeft="20dp"
+                android:paddingRight="20dp"
                 android:singleLine="true"
                 android:text="当前影视站：未加载"
                 android:textColor="@color/text_pill_selector"
-                android:textSize="14sp" />
+                android:textSize="18sp" />
         </LinearLayout>
 
         <TextView
             android:id="@+id/tvSysInfo"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="22dp"
-            android:background="@color/bg_surface"
-            android:lineSpacingExtra="4dp"
-            android:padding="14dp"
+            android:layout_marginTop="24dp"
+            android:background="@drawable/bg_panel"
+            android:lineSpacingExtra="6dp"
+            android:padding="18dp"
             android:textColor="@color/text_secondary"
-            android:textSize="13sp" />
+            android:textSize="17sp" />
     </LinearLayout>
 </ScrollView>

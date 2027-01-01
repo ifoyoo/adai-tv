@@ -372,6 +372,12 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_tidx_abbr ON title_index(pinyin_abbr);
             CREATE INDEX IF NOT EXISTS idx_tidx_full ON title_index(pinyin_full);
+            CREATE TABLE IF NOT EXISTS vod_tags (
+                vod_id INTEGER NOT NULL,
+                tag    TEXT NOT NULL,
+                PRIMARY KEY (vod_id, tag)
+            );
+            CREATE INDEX IF NOT EXISTS idx_vod_tags_tag ON vod_tags(tag, vod_id);
             """
         )
         conn.commit()
@@ -535,43 +541,122 @@ def query_suggestions(conn: sqlite3.Connection, wd: str, limit: int = 8) -> List
             SELECT title FROM title_index
             WHERE pinyin_abbr LIKE ? OR pinyin_full LIKE ?
             ORDER BY (pinyin_abbr = ?) DESC,
+                     (pinyin_full = ?) DESC,
                      (pinyin_abbr LIKE ?) DESC,
                      (pinyin_full LIKE ?) DESC,
                      weight DESC,
                      length(title) ASC
             LIMIT ?
             """,
-            (pfx, pfx, alnum, pfx, pfx, limit * 2),
+            (pfx, pfx, alnum, alnum, pfx, pfx, limit * 3),
         ).fetchall()
         _collect(rows)
 
-        if len(out) < limit and len(alnum) >= 3:
+        # Only fall back to "contains" for 4+ chars AND only on full pinyin / title.
+        # Never match pinyin initials as a substring: HSH must not match 交换生活的我们(jhshdwm).
+        if len(out) < limit and len(alnum) >= 4:
             any_q = f"%{alnum}%"
             rows2 = conn.execute(
                 """
                 SELECT title FROM title_index
-                WHERE pinyin_abbr LIKE ? OR pinyin_full LIKE ?
-                ORDER BY (pinyin_abbr LIKE ?) DESC, weight DESC, length(title) ASC
+                WHERE pinyin_full LIKE ? OR norm_title LIKE ?
+                ORDER BY (pinyin_full LIKE ?) DESC, weight DESC, length(title) ASC
                 LIMIT ?
                 """,
-                (any_q, any_q, any_q, limit * 2),
+                (any_q, any_q, pfx, limit * 2),
             ).fetchall()
             _collect(rows2)
     else:
         pfx = f"{q}%"
         any_q = f"%{q}%"
+        norm_q = normalize_title(q) or q
+        norm_any = f"%{norm_q}%"
         rows = conn.execute(
             """
             SELECT title FROM title_index
-            WHERE title LIKE ?
-            ORDER BY (title = ?) DESC, (title LIKE ?) DESC, weight DESC, length(title) ASC
+            WHERE title LIKE ? OR norm_title LIKE ?
+            ORDER BY (title = ? OR norm_title = ?) DESC,
+                     (title LIKE ? OR norm_title LIKE ?) DESC,
+                     weight DESC,
+                     length(title) ASC
             LIMIT ?
             """,
-            (any_q, q, pfx, limit * 2),
+            (any_q, norm_any, q, norm_q, pfx, f"{norm_q}%", limit * 3),
         ).fetchall()
         _collect(rows)
 
     return out[:limit]
+
+
+def query_suggestions_rich(conn: sqlite3.Connection, wd: str, limit: int = 8) -> List[Dict]:
+    """Suggestions with lightweight metadata so the TV client can show a richer chip."""
+    titles = query_suggestions(conn, wd, limit)
+    if not titles:
+        return []
+    norms = [normalize_title(t) for t in titles]
+    placeholders = ",".join("?" for _ in norms)
+    rows = conn.execute(
+        f"""
+        SELECT id, norm_title, vod_name, vod_year, vod_area, vod_pic, cat_id
+        FROM vods WHERE norm_title IN ({placeholders})
+        ORDER BY hot_score DESC, source_count DESC, id DESC
+        """,
+        norms,
+    ).fetchall()
+    by_norm = {}
+    for r in rows:
+        by_norm.setdefault(r["norm_title"], r)
+    out = []
+    for t in titles:
+        nr = normalize_title(t)
+        r = by_norm.get(nr)
+        item = {"title": t, "vod_id": 0, "year": "", "area": "", "type": "", "vod_pic": ""}
+        if r is not None:
+            item.update({
+                "title": r["vod_name"] or t,
+                "vod_id": int(r["id"]),
+                "year": r["vod_year"] or "",
+                "area": r["vod_area"] or "",
+                "type": CAT_NAME_MAP.get(r["cat_id"], ""),
+                "vod_pic": r["vod_pic"] or "",
+            })
+        out.append(item)
+    return out
+
+
+def seed_title_index(conn: sqlite3.Connection) -> int:
+    """Seed curated classic titles into the pinyin catalog (idempotent, safe on every start)."""
+    seeds = load_classic_seeds()
+    now = int(time.time())
+    rows = []
+    for raw in seeds:
+        title = _clean_index_title(raw)
+        if not title or len(title) < 2:
+            continue
+        if any(k in title for k in TITLE_JUNK_KEYWORDS) or any(k in title for k in NSFW_KEYWORDS):
+            continue
+        norm = normalize_title(title)
+        abbr, full = compute_pinyin(title)
+        if not norm or not abbr:
+            continue
+        rows.append((norm, title, abbr, full, 8, now))
+    if not rows:
+        return 0
+    with conn:
+        conn.executemany(
+            """
+            INSERT INTO title_index (norm_title, title, pinyin_abbr, pinyin_full, weight, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(norm_title) DO UPDATE SET
+                title       = CASE WHEN length(excluded.title) < length(title) THEN excluded.title ELSE title END,
+                pinyin_abbr = CASE WHEN pinyin_abbr = '' THEN excluded.pinyin_abbr ELSE pinyin_abbr END,
+                pinyin_full = CASE WHEN pinyin_full = '' THEN excluded.pinyin_full ELSE pinyin_full END,
+                weight      = MAX(weight, excluded.weight),
+                updated_at  = excluded.updated_at
+            """,
+            rows,
+        )
+    return len(rows)
 
 
 def clean_text(val: Optional[str], max_len: int = 500) -> str:
@@ -877,6 +962,200 @@ def classify_item(
     return cat_id, is_kids, sub_type
 
 
+_MOVIE_SUB_TYPE_TAGS = {
+    "动作片": "action",
+    "喜剧片": "comedy",
+    "爱情片": "romance",
+    "科幻片": "scifi",
+    "奇幻片": "fantasy",
+    "悬疑片": "mystery",
+    "惊悚片": "thriller",
+    "恐怖片": "horror",
+    "犯罪片": "crime",
+    "战争片": "war",
+    "剧情片": "drama",
+    "冒险片": "adventure",
+    "历史片": "history",
+    "家庭片": "family",
+    "灾难片": "disaster",
+    "动画电影": "animation",
+    "动画片": "animation",
+    "古装片": "historical",
+    "武侠片": "wuxia",
+    "音乐片": "music",
+    "西部片": "western",
+    "运动片": "sports",
+    "纪录片": "documentary",
+}
+
+# Lightweight editorial tags computed from the only metadata upstream gives us
+# (source category + title + synopsis). They power the same 类型/地区/年份/排序
+# filter sheet that mainstream TV apps offer for every channel.
+_CAT_TAG_RULES = {
+    2: [
+        ("mystery", ("悬疑", "谜案", "凶手", "密室", "真相", "失踪", "侦探", "推理", "破案", "罪案")),
+        ("crime", ("犯罪", "黑帮", "卧底", "黑社会", "杀手", "劫案", "绑架", "毒枭", "警探", "警察", "追凶", "监狱", "扫黑", "通缉")),
+        ("fantasy", ("奇幻", "魔法", "仙境", "魔幻", "神话", "封神", "西游", "聊斋", "仙侠", "妖精")),
+        ("adventure", ("冒险", "探险", "寻宝", "丛林", "荒岛", "航海", "远征", "夺宝")),
+        ("historical", ("古装", "武侠", "江湖", "皇帝", "王爷", "功夫", "宗师", "武林")),
+        ("scifi", ("科幻", "太空", "外星", "未来", "机器人", "人工智能", "星际", "时间旅行", "末日", "丧尸")),
+        ("family", ("家庭", "亲情", "父子", "母女", "兄妹", "宠物", "治愈")),
+        ("disaster", ("灾难", "地震", "海啸", "火山", "飓风", "洪水")),
+        ("history", ("历史", "古代", "王朝", "帝国", "抗战", "传记")),
+        ("music", ("音乐", "歌舞", "乐队", "歌手", "钢琴", "吉他")),
+        ("war", ("战争", "抗战", "战火", "士兵", "狙击", "战场", "将军")),
+        ("drama", ("剧情", "人生", "命运", "家族", "成长")),
+    ],
+    3: [
+        ("historical", ("古装", "皇帝", "皇后", "王爷", "太子", "公主", "宫廷", "王朝", "朝堂", "侯府", "嫡女", "庶女", "大宋", "大明", "大唐", "大秦", "长安", "凤", "王妃", "郡主", "仙侠", "修仙", "上神", "帝君", "天君")),
+        ("mystery", ("悬疑", "真相", "凶手", "案件", "谋杀", "谜", "秘密", "侦探", "推理", "失踪", "命案", "追凶", "破案", "罪案")),
+        ("crime", ("犯罪", "黑帮", "毒枭", "走私", "绑架", "杀人", "凶手", "警察", "警探", "卧底", "扫黑", "反黑", "监狱", "通缉", "黑社会")),
+        ("romance", ("爱情", "恋爱", "心动", "初恋", "婚姻", "结婚", "离婚", "前妻", "前夫", "总裁", "契约", "暗恋", "告白", "相亲", "闪婚", "良缘", "甜宠", "蜜恋", "佳人", "恋人", "宠爱")),
+        ("urban", ("都市", "职场", "公司", "总裁", "白领", "创业", "商战", "写字楼", "北漂", "沪漂", "公寓", "邻居", "社区", "大厂")),
+        ("family", ("家庭", "父母", "母亲", "父亲", "孩子", "亲情", "婆媳", "亲人", "女儿", "儿子", "家长", "一家")),
+        ("comedy", ("喜剧", "搞笑", "爆笑", "欢喜", "笑", "奇葩", "逗", "囧")),
+        ("fantasy", ("奇幻", "魔法", "仙侠", "修仙", "神仙", "妖族", "妖魔", "穿越", "重生", "系统", "天庭", "仙界", "灵", "幻境", "异能", "超能力", "神尊", "仙尊")),
+        ("scifi", ("科幻", "太空", "宇宙", "外星", "未来", "机器人", "人工智能", "时间旅行", "星际", "三体", "末日", "丧尸", "基因")),
+        ("youth", ("青春", "校园", "学生", "高考", "大学", "同桌", "少年", "毕业", "高中", "初中", "篮球", "游泳")),
+        ("history", ("历史", "王朝", "朝堂", "将军", "战争", "抗战", "民国", "长征", "革命", "觉醒")),
+        ("war", ("战争", "抗战", "军旅", "战场", "士兵", "部队", "军人", "特种兵", "志愿军", "敌后", "谍战", "狙击")),
+        ("wuxia", ("武侠", "江湖", "侠客", "门派", "武林", "功夫", "宗师", "剑客", "少侠")),
+        ("idol", ("偶像", "甜宠", "霸道总裁", "契约", "选秀", "练习生")),
+        ("spy", ("谍战", "间谍", "特工", "卧底", "情报", "特务")),
+        ("military", ("军旅", "军人", "部队", "士兵", "特种兵", "战场", "军营")),
+        ("period", ("年代", "民国", "知青", "改革", "老字号", "七八十年代", "七十年代", "八十年代")),
+        ("rural", ("农村", "乡村", "村庄", "农民", "扶贫", "致富", "屯", "山村", "支书")),
+        ("drama", ("剧情", "命运", "人生", "家族", "奋斗", "成长", "传奇")),
+    ],
+    4: [
+        ("hotblood", ("热血", "战斗", "对决", "决战", "武道", "忍", "死神", "火影", "海贼", "龙珠", "英雄", "冠军", "魔王", "勇者", "战神", "斗罗", "斗破", "吞噬", "完美世界", "凡人", "仙逆", "神帝", "剑尊", "至尊")),
+        ("adventure", ("冒险", "探险", "旅程", "旅行", "异世界", "海岛", "海盗", "宝可梦", "数码", "魔导", "精灵", "勇者", "地下城", "迷宫")),
+        ("comedy", ("搞笑", "喜剧", "爆笑", "沙雕", "呆", "搞笑", "兄", "搞怪", "日常", "轻松")),
+        ("romance", ("恋爱", "恋爱", "甜蜜", "女友", "男友", "婚约", "心动", "告白", "约会", "伪恋", "青梅竹马", "老婆", "恋人", "女神", "约会")),
+        ("fantasy", ("奇幻", "魔法", "魔女", "魔王", "仙", "神", "妖精", "异世界", "转生", "穿越", "召唤", "勇者", "精灵", "兽", "巨龙", "龙", "幻想")),
+        ("scifi", ("科幻", "机甲", "赛博", "未来", "宇宙", "星际", "太空", "机器人", "人工智能", "高达", "钢弹", "星舰", "末世", "末日")),
+        ("mystery", ("悬疑", "推理", "侦探", "谜", "真相", "案件", "凶手", "杀人", "诅咒", "怪谈", "幽灵", "鬼", "怪异", "诡")),
+        ("healing", ("治愈", "温泉", "猫", "狗", "慢", "轻松", "咖啡", "花", "夏", "春", "旅途", "食堂", "日常")),
+        ("school", ("校园", "学园", "高中", "学院", "学生", "老师", "社团", "班级", "同桌", "放学", "青春")),
+        ("sports", ("运动", "篮球", "足球", "排球", "网球", "棒球", "游泳", "拳", "摔跤", "跑步", "比赛", "灌篮", "网球", "乒乓", "滑板")),
+        ("mecha", ("机甲", "高达", "钢弹", "机器人", "变形", "机甲战士", "装甲")),
+        ("xianxia", ("修仙", "仙尊", "仙帝", "飞升", "宗门", "修真", "灵根", "剑修", "丹药", "炼气", "凡人", "仙途", "神王", "武帝", "战神")),
+        ("daily", ("日常", "生活", "咖啡", "美食", "温泉", "小猫", "宿舍", "便利店", "上班", "社畜")),
+        ("movie", ("剧场版", "大电影", "电影版")),
+    ],
+    6: [
+        ("reality", ("真人秀", "挑战", "奔跑", "极限", "户外", "生存", "冒险", "旅行", "客栈", "农场", "舞台", "体验", "请就位", "出发", "现在就", "徒步", "露营")),
+        ("music", ("音乐", "歌", "唱", "声生", "乐队", "演唱会", "音乐会", "歌谣", "歌手", "说唱", "嘻哈", "舞台", "好声音", "唱作")),
+        ("comedy", ("喜剧", "脱口秀", "相声", "小品", "笑", "大会", "奇葩", "吐槽")),
+        ("romance", ("恋爱", "心动", "恋", "约会", "相亲", "结婚", "离婚", "夫妻", "爱的", "浪漫", "再见爱人", "喜欢你", "婚礼", "女儿们的", "妻子的")),
+        ("travel", ("旅行", "旅游", "自驾", "出发", "远方", "环游", "漫游", "打卡", "假期", "说走就走")),
+        ("food", ("美食", "美味", "厨房", "餐厅", "做饭", "吃", "味道", "火锅", "烧烤", "中餐厅", "厨", "下饭", "夜宵")),
+        ("talk", ("脱口秀", "访谈", "对话", "圆桌", "十三邀", "鲁豫", "面对面", "专访", "奇葩说")),
+        ("parenting", ("亲子", "爸爸", "妈妈", "孩子", "宝贝", "萌娃", "带娃", "我们的爸爸", "爸爸当家", "妈妈是超人")),
+        ("culture", ("文化", "国宝", "诗词", "读书", "汉字", "博物馆", "典籍", "非遗", "国风", "戏曲", "戏剧", "诗词大会", "国家宝藏")),
+        ("mystery", ("推理", "侦探", "密室", "剧本", "大逃脱", "谜", "案件", "悬疑", "探案", "名侦探", "明星大侦探")),
+        ("game", ("游戏", "电竞", "王者", "吃鸡", "英雄联盟", "桌游", "狼人杀", "峡谷")),
+        ("life", ("生活", "日常", "向往", "慢", "宿舍", "客栈", "民宿", "农场", "种地", "家务", "改造", "装修")),
+        ("gala", ("晚会", "春晚", "跨年", "中秋", "元宵", "盛典", "颁奖", "歌会", "演唱会", "之夜", "大赏", "音乐节")),
+        ("talent", ("选秀", "练习生", "偶像", "创造", "青春有你", "乘风", "披荆斩棘", "歌手", "好声音", "唱跳", "成团")),
+        ("interview", ("访谈", "对话", "访问", "圆桌", "十三邀", "鲁豫", "面对面", "专访", "聊聊")),
+        ("competition", ("竞技", "比赛", "对决", "大赛", "联赛", "淘汰", "冠军", "炸场", "对决", "pk")),
+    ],
+    5: [
+        ("nature", ("自然", "地球", "海洋", "深海", "森林", "草原", "沙漠", "极地", "冰川", "山脉", "河流", "野生", "鸟类", "鲸", "星球", "生态", "季节", "自然")),
+        ("animal", ("动物", "猫", "狗", "狮子", "老虎", "豹", "熊", "鸟", "鲸", "鲨", "企鹅", "猴", "熊猫", "象", "昆虫", "宠物", "野生", "海豚", "美洲豹")),
+        ("history", ("历史", "古代", "王朝", "皇", "帝国", "战争", "文明", "遗址", "考古", "文物", "故宫", "丝绸之路", "长征", "二战", "一战", "古罗马", "埃及")),
+        ("humanities", ("人文", "文化", "艺术", "音乐", "文学", "书", "诗", "非遗", "古琴", "书法", "绘画", "舞蹈", "电影", "匠", "手作", "村落", "风俗", "国宝")),
+        ("tech", ("科技", "科学", "物理", "宇宙", "太空", "火箭", "航天", "人工智能", "机器人", "工程", "未来", "量子", "实验", "数学", "化学", "生物", "基因", "医学")),
+        ("food", ("美食", "味道", "舌尖", "餐厅", "厨师", "烹饪", "风味", "烧烤", "火锅", "面", "茶", "咖啡", "甜点", "食")),
+        ("society", ("社会", "犯罪", "警察", "医院", "学校", "城市", "乡村", "生活", "人物", "故事", "人间", "真实", "调查", "案件", "生存", "打工", "家庭", "女性", "儿童", "守护解放西")),
+        ("military", ("军事", "战争", "武器", "坦克", "飞机", "航母", "士兵", "战役", "特种", "导弹", "军")),
+        ("universe", ("宇宙", "太空", "星球", "行星", "恒星", "银河", "外星", "航天", "天文", "火星", "月球", "太阳", "地球")),
+        ("geography", ("地理", "地图", "航拍", "城市", "国家", "河流", "山脉", "大陆", "极地", "国家公园", "边境")),
+        ("art", ("艺术", "绘画", "音乐", "舞蹈", "摄影", "建筑", "设计", "文学", "书法", "电影", "戏剧", "雕塑", "时尚", "涂鸦", "画家")),
+        ("sports", ("体育", "足球", "篮球", "奥运", "冠军", "比赛", "运动员", "极限", "攀岩", "滑雪", "冲浪")),
+        ("medicine", ("医学", "医院", "医生", "疾病", "健康", "人体", "大脑", "基因", "疫苗", "疫情", "手术", "病人")),
+    ],
+    1: [
+        ("kidsong", ("儿歌", "童谣", "宝宝", "贝瓦", "巴塔木", "唱歌", "律动", "亲子操", "舞蹈")),
+        ("edu", ("早教", "益智", "启蒙", "学习", "数学", "英语", "拼音", "识字", "课堂", "学堂", "巴士", "颜色", "形状", "数字", "积木", "专注力", "思维", "小课堂", "宝宝巴士")),
+        ("science", ("科普", "科学", "自然", "动物", "恐龙", "宇宙", "太空", "实验", "十万个为什么", "百科", "世界", "探索", "海底")),
+        ("adventure", ("冒险", "探险", "超级飞侠", "汪汪队", "海底小纵队", "救援", "英雄", "超人", "奥特曼", "铠甲", "勇气", "力量", "宠物", "小马", "精灵", "宝可梦")),
+        ("family", ("亲子", "爸爸", "妈妈", "家庭", "宝宝", "孩子", "成长", "陪伴", "一家人", "大头儿子", "小猪佩奇")),
+    ],
+}
+
+
+def compute_tags(
+    cat_id: int,
+    vod_name: str,
+    vod_content: str = "",
+    type_name: str = "",
+    sub_type: str = "",
+    max_ep: int = 1,
+) -> List[str]:
+    text = f"{vod_name or ''} {vod_content or ''} {type_name or ''}".lower()
+    tags = set()
+    st = sub_type or ""
+    tn = type_name or ""
+    if cat_id == 2:
+        mapped = _MOVIE_SUB_TYPE_TAGS.get(st)
+        if mapped:
+            tags.add(mapped)
+        if "动画" in st or "动画" in tn or "动漫" in tn:
+            tags.add("animation")
+        if "纪录" in tn or "记录" in tn:
+            tags.add("documentary")
+        if st in ("4K片", "电影") and not tags:
+            tags.add("drama")
+    elif cat_id == 4:
+        if st == "动画电影" or (max_ep or 1) <= 2 or "剧场版" in (vod_name or ""):
+            tags.add("movie")
+        if st in ("国漫", "日漫", "欧美动漫", "动漫"):
+            # keep sub_type info as a tag too for "全部" sorting parity
+            pass
+    elif cat_id == 1:
+        if (max_ep or 1) <= 2 and not any(k in (vod_name or "") for k in ("儿歌", "童谣", "宝宝巴士", "贝瓦")):
+            tags.add("movie")
+        else:
+            tags.add("series")
+    for tag, kws in _CAT_TAG_RULES.get(cat_id, []):
+        if any(k in text for k in kws):
+            tags.add(tag)
+    if not tags and cat_id in (3, 4, 5, 6):
+        tags.add("drama" if cat_id == 3 else "life")
+    return sorted(tags)
+
+
+def _set_vod_tags(conn: sqlite3.Connection, vod_id: int, tags: Iterable[str]) -> None:
+    conn.execute("DELETE FROM vod_tags WHERE vod_id = ?", (vod_id,))
+    for tag in tags:
+        conn.execute("INSERT OR IGNORE INTO vod_tags (vod_id, tag) VALUES (?, ?)", (vod_id, tag))
+
+
+def backfill_vod_tags(conn: sqlite3.Connection) -> int:
+    """Recompute editorial tags for all existing vods (idempotent, fast for ~10k rows)."""
+    rows = conn.execute(
+        """
+        SELECT v.id, v.cat_id, v.vod_name, v.vod_content, v.sub_type, v.max_ep,
+               COALESCE((SELECT vs.source_type_name FROM vod_sources vs
+                         WHERE vs.vod_id = v.id ORDER BY vs.source_priority LIMIT 1), '') AS tn
+        FROM vods v
+        """
+    ).fetchall()
+    with conn:
+        conn.execute("DELETE FROM vod_tags")
+        for r in rows:
+            tags = compute_tags(
+                r["cat_id"], r["vod_name"], r["vod_content"], r["tn"], r["sub_type"], r["max_ep"]
+            )
+            conn.executemany(
+                "INSERT OR IGNORE INTO vod_tags (vod_id, tag) VALUES (?, ?)",
+                [(r["id"], t) for t in tags],
+            )
+    return len(rows)
+
+
 def _media_group(cat_id: int) -> str:
     if cat_id in (1, 4):
         return "a"
@@ -1125,11 +1404,13 @@ def upsert_items(
         vod_time = clean_text(x.get("vod_time"), 32)
         remote_id = str(x.get("vod_id", ""))
         py_abbr, py_full = compute_pinyin(vod_name)
+        tags = compute_tags(cat_id, vod_name, vod_content, raw_tn, sub_type, ep_cnt)
 
         prepared.append((
             mkey, norm, cat_id, sub_type, is_kids, vod_name, vod_pic, vod_remarks,
             vod_year, vod_area, vod_actor, vod_director, vod_content,
             vod_time, py_abbr, py_full, remote_id, raw_tn, play_from, play_url, ep_cnt,
+            tags,
         ))
 
     if not prepared:
@@ -1144,6 +1425,7 @@ def upsert_items(
                 mkey, norm, cat_id, sub_type, is_kids, vod_name, vod_pic, vod_remarks,
                 vod_year, vod_area, vod_actor, vod_director, vod_content,
                 vod_time, py_abbr, py_full, remote_id, raw_tn, play_from, play_url, ep_cnt,
+                tags,
             ) = row
 
             init_rank = compute_rank_score(vod_time, 1, vod_remarks, vod_name, vod_pic, cat_id)
@@ -1178,6 +1460,7 @@ def upsert_items(
                 ),
             )
             vod_id = conn.execute("SELECT id FROM vods WHERE merge_key = ?", (mkey,)).fetchone()["id"]
+            _set_vod_tags(conn, vod_id, tags)
 
             conn.execute(
                 """
@@ -1229,6 +1512,13 @@ def upsert_items(
                 "UPDATE vods SET source_count = ?, max_ep = ?, rank_score = ?, hot_score = ? WHERE id = ?",
                 (sc, mep, rscore, hscore, vid),
             )
+
+    # Keep the pinyin autocomplete catalog fresh: anything playable that we have
+    # seen (including titles fetched by a keyword search) becomes searchable by initials.
+    try:
+        upsert_title_index(conn, [(row[5], row[17], 1) for row in prepared])
+    except Exception:
+        pass
 
     return affected_ids
 

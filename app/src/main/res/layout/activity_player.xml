@@ -22,25 +22,25 @@
         android:background="@color/bg_overlay"
         android:gravity="center"
         android:orientation="vertical"
-        android:paddingLeft="24dp"
-        android:paddingTop="14dp"
-        android:paddingRight="24dp"
-        android:paddingBottom="14dp"
+        android:paddingLeft="30dp"
+        android:paddingTop="18dp"
+        android:paddingRight="30dp"
+        android:paddingBottom="18dp"
         android:visibility="gone">
 
         <ProgressBar
             android:id="@+id/playerLoading"
-            android:layout_width="38dp"
-            android:layout_height="38dp"
+            android:layout_width="46dp"
+            android:layout_height="46dp"
             android:visibility="gone" />
 
         <TextView
             android:id="@+id/tvCenterMsg"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
+            android:layout_marginTop="8dp"
             android:textColor="@color/text_primary"
-            android:textSize="16sp"
+            android:textSize="22sp"
             android:textStyle="bold" />
     </LinearLayout>
 
@@ -58,10 +58,10 @@
             android:background="@color/bg_overlay"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingLeft="22dp"
-            android:paddingTop="12dp"
-            android:paddingRight="22dp"
-            android:paddingBottom="12dp">
+            android:paddingLeft="28dp"
+            android:paddingTop="16dp"
+            android:paddingRight="28dp"
+            android:paddingBottom="16dp">
 
             <TextView
                 android:id="@+id/tvHudTitle"
@@ -71,16 +71,16 @@
                 android:ellipsize="end"
                 android:singleLine="true"
                 android:textColor="@color/text_primary"
-                android:textSize="18sp"
+                android:textSize="24sp"
                 android:textStyle="bold" />
 
             <TextView
                 android:id="@+id/tvHudMeta"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginLeft="12dp"
+                android:layout_marginLeft="14dp"
                 android:textColor="@color/accent_gold"
-                android:textSize="14sp" />
+                android:textSize="18sp" />
         </LinearLayout>
 
         <View
@@ -93,10 +93,10 @@
             android:layout_height="wrap_content"
             android:background="@color/bg_overlay"
             android:orientation="vertical"
-            android:paddingLeft="22dp"
-            android:paddingTop="10dp"
-            android:paddingRight="22dp"
-            android:paddingBottom="14dp">
+            android:paddingLeft="28dp"
+            android:paddingTop="14dp"
+            android:paddingRight="28dp"
+            android:paddingBottom="18dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -110,15 +110,15 @@
                     android:layout_height="wrap_content"
                     android:text="00:00"
                     android:textColor="@color/text_primary"
-                    android:textSize="13sp" />
+                    android:textSize="18sp" />
 
                 <ProgressBar
                     android:id="@+id/seekProgress"
                     style="?android:attr/progressBarStyleHorizontal"
                     android:layout_width="0dp"
-                    android:layout_height="8dp"
-                    android:layout_marginLeft="12dp"
-                    android:layout_marginRight="12dp"
+                    android:layout_height="10dp"
+                    android:layout_marginLeft="14dp"
+                    android:layout_marginRight="14dp"
                     android:layout_weight="1"
                     android:max="1000"
                     android:progress="0" />
@@ -129,13 +129,13 @@
                     android:layout_height="wrap_content"
                     android:text="00:00"
                     android:textColor="@color/text_secondary"
-                    android:textSize="13sp" />
+                    android:textSize="18sp" />
             </LinearLayout>
 
             <HorizontalScrollView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
+                android:layout_marginTop="14dp"
                 android:overScrollMode="never"
                 android:scrollbars="none">
 
@@ -145,125 +145,125 @@
                     android:gravity="center_vertical"
                     android:orientation="horizontal">
 
-                <TextView
-                    android:id="@+id/btnHudPlayPause"
-                    android:layout_width="wrap_content"
-                    android:layout_height="34dp"
-                    android:background="@drawable/bg_focus_pill"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center"
-                    android:paddingLeft="14dp"
-                    android:paddingRight="14dp"
-                    android:text="暂停"
-                    android:textColor="@color/text_pill_selector"
-                    android:textSize="13sp" />
+                    <TextView
+                        android:id="@+id/btnHudPlayPause"
+                        android:layout_width="wrap_content"
+                        android:layout_height="44dp"
+                        android:background="@drawable/bg_focus_pill"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingLeft="18dp"
+                        android:paddingRight="18dp"
+                        android:text="暂停"
+                        android:textColor="@color/text_pill_selector"
+                        android:textSize="17sp" />
 
-                <TextView
-                    android:id="@+id/btnHudNextEp"
-                    android:layout_width="wrap_content"
-                    android:layout_height="34dp"
-                    android:layout_marginLeft="8dp"
-                    android:background="@drawable/bg_focus_pill"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center"
-                    android:paddingLeft="14dp"
-                    android:paddingRight="14dp"
-                    android:text="下一集"
-                    android:textColor="@color/text_pill_selector"
-                    android:textSize="13sp"
-                    android:visibility="gone" />
+                    <TextView
+                        android:id="@+id/btnHudNextEp"
+                        android:layout_width="wrap_content"
+                        android:layout_height="44dp"
+                        android:layout_marginLeft="10dp"
+                        android:background="@drawable/bg_focus_pill"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingLeft="18dp"
+                        android:paddingRight="18dp"
+                        android:text="下一集"
+                        android:textColor="@color/text_pill_selector"
+                        android:textSize="17sp"
+                        android:visibility="gone" />
 
-                <TextView
-                    android:id="@+id/btnHudEpisodes"
-                    android:layout_width="wrap_content"
-                    android:layout_height="34dp"
-                    android:layout_marginLeft="8dp"
-                    android:background="@drawable/bg_focus_pill"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center"
-                    android:paddingLeft="14dp"
-                    android:paddingRight="14dp"
-                    android:text="选集"
-                    android:textColor="@color/text_pill_selector"
-                    android:textSize="13sp" />
+                    <TextView
+                        android:id="@+id/btnHudEpisodes"
+                        android:layout_width="wrap_content"
+                        android:layout_height="44dp"
+                        android:layout_marginLeft="10dp"
+                        android:background="@drawable/bg_focus_pill"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingLeft="18dp"
+                        android:paddingRight="18dp"
+                        android:text="选集"
+                        android:textColor="@color/text_pill_selector"
+                        android:textSize="17sp" />
 
-                <TextView
-                    android:id="@+id/btnHudRoutes"
-                    android:layout_width="wrap_content"
-                    android:layout_height="34dp"
-                    android:layout_marginLeft="8dp"
-                    android:background="@drawable/bg_focus_pill"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center"
-                    android:paddingLeft="14dp"
-                    android:paddingRight="14dp"
-                    android:text="换源"
-                    android:textColor="@color/text_pill_selector"
-                    android:textSize="13sp" />
+                    <TextView
+                        android:id="@+id/btnHudRoutes"
+                        android:layout_width="wrap_content"
+                        android:layout_height="44dp"
+                        android:layout_marginLeft="10dp"
+                        android:background="@drawable/bg_focus_pill"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingLeft="18dp"
+                        android:paddingRight="18dp"
+                        android:text="换源"
+                        android:textColor="@color/text_pill_selector"
+                        android:textSize="17sp" />
 
-                <TextView
-                    android:id="@+id/btnHudSpeed"
-                    android:layout_width="wrap_content"
-                    android:layout_height="34dp"
-                    android:layout_marginLeft="8dp"
-                    android:background="@drawable/bg_focus_pill"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center"
-                    android:paddingLeft="14dp"
-                    android:paddingRight="14dp"
-                    android:text="倍速 1.0x"
-                    android:textColor="@color/text_pill_selector"
-                    android:textSize="13sp" />
+                    <TextView
+                        android:id="@+id/btnHudSpeed"
+                        android:layout_width="wrap_content"
+                        android:layout_height="44dp"
+                        android:layout_marginLeft="10dp"
+                        android:background="@drawable/bg_focus_pill"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingLeft="18dp"
+                        android:paddingRight="18dp"
+                        android:text="倍速 1.0x"
+                        android:textColor="@color/text_pill_selector"
+                        android:textSize="17sp" />
 
-                <TextView
-                    android:id="@+id/btnHudSkipIntro"
-                    android:layout_width="wrap_content"
-                    android:layout_height="34dp"
-                    android:layout_marginLeft="8dp"
-                    android:background="@drawable/bg_focus_pill"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center"
-                    android:paddingLeft="14dp"
-                    android:paddingRight="14dp"
-                    android:text="跳片头 关"
-                    android:textColor="@color/text_pill_selector"
-                    android:textSize="13sp" />
+                    <TextView
+                        android:id="@+id/btnHudSkipIntro"
+                        android:layout_width="wrap_content"
+                        android:layout_height="44dp"
+                        android:layout_marginLeft="10dp"
+                        android:background="@drawable/bg_focus_pill"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingLeft="18dp"
+                        android:paddingRight="18dp"
+                        android:text="跳片头 关"
+                        android:textColor="@color/text_pill_selector"
+                        android:textSize="17sp" />
 
-                <TextView
-                    android:id="@+id/btnHudAspect"
-                    android:layout_width="wrap_content"
-                    android:layout_height="34dp"
-                    android:layout_marginLeft="8dp"
-                    android:background="@drawable/bg_focus_pill"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center"
-                    android:paddingLeft="14dp"
-                    android:paddingRight="14dp"
-                    android:text="自适应"
-                    android:textColor="@color/text_pill_selector"
-                    android:textSize="13sp" />
+                    <TextView
+                        android:id="@+id/btnHudAspect"
+                        android:layout_width="wrap_content"
+                        android:layout_height="44dp"
+                        android:layout_marginLeft="10dp"
+                        android:background="@drawable/bg_focus_pill"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingLeft="18dp"
+                        android:paddingRight="18dp"
+                        android:text="自适应"
+                        android:textColor="@color/text_pill_selector"
+                        android:textSize="17sp" />
 
-                <TextView
-                    android:id="@+id/btnHudDecode"
-                    android:layout_width="wrap_content"
-                    android:layout_height="34dp"
-                    android:layout_marginLeft="8dp"
-                    android:background="@drawable/bg_focus_pill"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center"
-                    android:paddingLeft="14dp"
-                    android:paddingRight="14dp"
-                    android:text="硬解"
-                    android:textColor="@color/text_pill_selector"
-                    android:textSize="13sp" />
+                    <TextView
+                        android:id="@+id/btnHudDecode"
+                        android:layout_width="wrap_content"
+                        android:layout_height="44dp"
+                        android:layout_marginLeft="10dp"
+                        android:background="@drawable/bg_focus_pill"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingLeft="18dp"
+                        android:paddingRight="18dp"
+                        android:text="硬解"
+                        android:textColor="@color/text_pill_selector"
+                        android:textSize="17sp" />
                 </LinearLayout>
             </HorizontalScrollView>
         </LinearLayout>
@@ -272,12 +272,12 @@
     <!-- Right-side Drawer for Episodes or Routes -->
     <LinearLayout
         android:id="@+id/sideDrawer"
-        android:layout_width="320dp"
+        android:layout_width="420dp"
         android:layout_height="match_parent"
         android:layout_gravity="end"
-        android:background="#E60E121A"
+        android:background="#EE0E121A"
         android:orientation="vertical"
-        android:padding="16dp"
+        android:padding="20dp"
         android:visibility="gone">
 
         <TextView
@@ -286,14 +286,14 @@
             android:layout_height="wrap_content"
             android:text="选集"
             android:textColor="@color/accent"
-            android:textSize="17sp"
+            android:textSize="24sp"
             android:textStyle="bold" />
 
         <androidx.recyclerview.widget.RecyclerView
             android:id="@+id/rvSideList"
             android:layout_width="match_parent"
             android:layout_height="0dp"
-            android:layout_marginTop="10dp"
+            android:layout_marginTop="14dp"
             android:layout_weight="1"
             android:overScrollMode="never" />
     </LinearLayout>

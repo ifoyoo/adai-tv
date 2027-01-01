@@ -10,6 +10,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.adai.tv.R
 import com.adai.tv.data.CategoryItem
 import com.adai.tv.data.HistoryEntry
+import com.adai.tv.data.SuggestItem
 import com.adai.tv.data.VodItem
 import com.adai.tv.net.PosterLoader
 
@@ -80,6 +81,15 @@ data class CardEntry(
     val sub: String = "",
     val siteKey: String = ""
 )
+
+/** Compact one-line meta used under poster cards (year · region). */
+fun vodMeta(v: VodItem): String {
+    val parts = ArrayList<String>(2)
+    if (v.year.isNotBlank()) parts.add(v.year)
+    if (v.area.isNotBlank()) parts.add(v.area)
+    if (parts.isEmpty() && v.typeName.isNotBlank()) parts.add(v.typeName)
+    return parts.joinToString(" · ")
+}
 
 class ScrollPauseListener : RecyclerView.OnScrollListener() {
     private var wasPaused = false
@@ -291,7 +301,8 @@ class ChipAdapter(
 ) : RecyclerView.Adapter<ChipAdapter.VH>() {
 
     private var items: List<String> = emptyList()
-    private var selectedPos: Int = -1
+    var selectedPos: Int = -1
+        private set
 
     fun submit(list: List<String>, selected: Int = -1) {
         items = list
@@ -322,5 +333,42 @@ class ChipAdapter(
 
     class VH(v: View) : RecyclerView.ViewHolder(v) {
         val tv: TextView = v.findViewById(R.id.tvChip)
+    }
+}
+
+/** Rich suggestion chip: title + optional year/type metadata from the aggregator. */
+class SuggestAdapter(
+    private val onClick: (Int, SuggestItem) -> Unit
+) : RecyclerView.Adapter<SuggestAdapter.VH>() {
+
+    private var items: List<SuggestItem> = emptyList()
+
+    fun submit(list: List<SuggestItem>) {
+        items = list
+        notifyDataSetChanged()
+    }
+
+    override fun getItemCount(): Int = items.size
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+        val v = LayoutInflater.from(parent.context).inflate(R.layout.item_suggest_chip, parent, false)
+        return VH(v)
+    }
+
+    override fun onBindViewHolder(holder: VH, position: Int) {
+        val item = items[position]
+        holder.tvTitle.text = item.title
+        val meta = listOf(item.year, item.area, item.typeName)
+            .filter { it.isNotBlank() }
+            .distinct()
+            .joinToString(" · ")
+        holder.tvMeta.text = meta
+        holder.tvMeta.visibility = if (meta.isEmpty()) View.GONE else View.VISIBLE
+        holder.itemView.setOnClickListener { onClick(position, item) }
+    }
+
+    class VH(v: View) : RecyclerView.ViewHolder(v) {
+        val tvTitle: TextView = v.findViewById(R.id.tvSuggestTitle)
+        val tvMeta: TextView = v.findViewById(R.id.tvSuggestMeta)
     }
 }
