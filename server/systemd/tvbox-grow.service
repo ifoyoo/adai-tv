@@ -6,9 +6,10 @@ After=network-online.target
 Type=oneshot
 WorkingDirectory=/srv/apps/tvbox
 Environment=PYTHONUNBUFFERED=1
+Environment=MALLOC_ARENA_MAX=2
 Environment=TVBOX_APP_DIR=/srv/apps/tvbox
 Environment=TVBOX_DATA_DIR=/srv/data/tvbox
 Environment=TVBOX_GROW_SOURCES=ikun
-ExecStart=/usr/bin/python3 /srv/apps/tvbox/sync.py --grow --grow-target 15000 --grow-pages 120 --grow-sleep 0.2
+ExecStart=/usr/bin/python3 /srv/apps/tvbox/sync.py --grow --grow-target 20000 --grow-pages 60 --grow-sleep 0.25
 Nice=10
 MemoryMax=180M
