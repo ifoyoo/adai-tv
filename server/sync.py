@@ -3,6 +3,7 @@
 
 import argparse
 import concurrent.futures
+import gc
 import fcntl
 import os
 import sys
@@ -554,6 +555,8 @@ def run_grow(target: int = 15000, max_pages: int = 80, sleep_sec: float = 0.2, s
                         )
                     states[key] = skip_to
                     log(f"  grow [{key}] 连续 5 页无新增，跳过无新区间 {next_pg}->{skip_to}")
+                if pages_done % 10 == 0:
+                    gc.collect()
                 if sleep_sec > 0:
                     time.sleep(sleep_sec)
                 if current >= target:
