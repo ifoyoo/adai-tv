@@ -10,6 +10,6 @@ Environment=MALLOC_ARENA_MAX=2
 Environment=TVBOX_APP_DIR=/srv/apps/tvbox
 Environment=TVBOX_DATA_DIR=/srv/data/tvbox
 Environment=TVBOX_GROW_SOURCES=ikun
-ExecStart=/usr/bin/python3 /srv/apps/tvbox/sync.py --grow --grow-target 20000 --grow-pages 60 --grow-sleep 0.25 --grow-skip 40
+ExecStart=/usr/bin/python3 /srv/apps/tvbox/sync.py --grow --grow-target 30000 --grow-pages 60 --grow-sleep 0.25 --grow-skip 40
 Nice=10
 MemoryMax=180M
