@@ -453,6 +453,10 @@ def run_grow(target: int = 15000, max_pages: int = 80, sleep_sec: float = 0.2) -
     """Controlled, resumable, low-concurrency historical page crawl until the local vod count reaches target."""
     t0 = time.monotonic()
     sources = db.load_sources()
+    only = os.environ.get("TVBOX_GROW_SOURCES", "").strip()
+    if only:
+        allowed = {k.strip() for k in only.split(",") if k.strip()}
+        sources = [s for s in sources if s.get("key") in allowed]
     if not sources:
         log("Grow: no sources configured")
         return
