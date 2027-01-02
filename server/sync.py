@@ -449,7 +449,7 @@ def print_stats() -> None:
         conn.close()
 
 
-def run_grow(target: int = 15000, max_pages: int = 80, sleep_sec: float = 0.2) -> None:
+def run_grow(target: int = 15000, max_pages: int = 80, sleep_sec: float = 0.2, skip_pages: int = 40) -> None:
     """Controlled, resumable, low-concurrency historical page crawl until the local vod count reaches target."""
     t0 = time.monotonic()
     sources = db.load_sources()
@@ -470,6 +470,7 @@ def run_grow(target: int = 15000, max_pages: int = 80, sleep_sec: float = 0.2) -
             log("Grow: target already reached, nothing to do")
             return
         states = {}
+        zero_streak = {}
         for s in sources:
             row = conn.execute(
                 "SELECT next_page FROM backfill_state WHERE source_key = ? AND scope = 'general'",
@@ -534,9 +535,25 @@ def run_grow(target: int = 15000, max_pages: int = 80, sleep_sec: float = 0.2) -
                 pages_done += 1
                 progressed = True
                 saved_total += len(saved_ids)
-                states[key] = next_pg
+                prev_count = current
                 current = conn.execute("SELECT COUNT(*) FROM vods").fetchone()[0]
-                log(f"  grow page {pages_done}/{max_pages} vods={current} [{key}] pg={pg} raw={len(lst)} saved={len(saved_ids)} next={next_pg}")
+                new_added = current - prev_count
+                states[key] = next_pg
+                if next_pg > 0 and new_added <= 0:
+                    zero_streak[key] = zero_streak.get(key, 0) + 1
+                else:
+                    zero_streak[key] = 0
+                log(f"  grow page {pages_done}/{max_pages} vods={current} [{key}] pg={pg} raw={len(lst)} saved={len(saved_ids)} new={new_added} next={next_pg}")
+                if next_pg > 0 and zero_streak.get(key, 0) >= 5 and skip_pages > 0:
+                    skip_to = next_pg + skip_pages
+                    zero_streak[key] = 0
+                    with conn:
+                        conn.execute(
+                            "UPDATE backfill_state SET next_page = ?, updated_at = ? WHERE source_key = ? AND scope = 'general'",
+                            (skip_to, int(time.time()), key),
+                        )
+                    states[key] = skip_to
+                    log(f"  grow [{key}] 连续 5 页无新增，跳过无新区间 {next_pg}->{skip_to}")
                 if sleep_sec > 0:
                     time.sleep(sleep_sec)
                 if current >= target:
@@ -723,6 +740,7 @@ def main() -> None:
     parser.add_argument("--grow-target", type=int, default=15000, help="Target local vod count for --grow")
     parser.add_argument("--grow-pages", type=int, default=80, help="Max pages per --grow run")
     parser.add_argument("--grow-sleep", type=float, default=0.2, help="Sleep seconds between pages for --grow")
+    parser.add_argument("--grow-skip", type=int, default=40, help="Skip pages after 5 consecutive zero-new pages for --grow")
     parser.add_argument("--stats", action="store_true", help="Print DB stats")
     parser.add_argument("--pages", type=int, default=12, help="Pages per source for --init")
     args = parser.parse_args()
@@ -779,7 +797,8 @@ def main() -> None:
         if args.search_report:
             print_search_report()
         if args.grow:
-            run_grow(target=args.grow_target, max_pages=args.grow_pages, sleep_sec=args.grow_sleep)
+            run_grow(target=args.grow_target, max_pages=args.grow_pages, sleep_sec=args.grow_sleep,
+                     skip_pages=args.grow_skip)
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         lock_fd.close()
