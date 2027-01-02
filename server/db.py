@@ -448,6 +448,13 @@ def init_db() -> None:
                 PRIMARY KEY (vod_id, route_key)
             );
             CREATE INDEX IF NOT EXISTS idx_line_reports_vod ON line_reports(vod_id);
+            CREATE TABLE IF NOT EXISTS backfill_state (
+                source_key TEXT NOT NULL,
+                scope      TEXT NOT NULL DEFAULT 'general',
+                next_page  INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (source_key, scope)
+            );
             """
         )
         lcols = {r[1] for r in conn.execute("PRAGMA table_info(line_reports)").fetchall()}

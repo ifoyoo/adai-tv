@@ -449,6 +449,111 @@ def print_stats() -> None:
         conn.close()
 
 
+def run_grow(target: int = 15000, max_pages: int = 80, sleep_sec: float = 0.2) -> None:
+    """Controlled, resumable, low-concurrency historical page crawl until the local vod count reaches target."""
+    t0 = time.monotonic()
+    sources = db.load_sources()
+    if not sources:
+        log("Grow: no sources configured")
+        return
+    conn = db.connect_db()
+    session = db.make_http_session(pool_size=4)
+    type_cache = {}
+    try:
+        current = conn.execute("SELECT COUNT(*) FROM vods").fetchone()[0]
+        log(f"Grow start: current_vods={current} target={target} max_pages={max_pages} sleep={sleep_sec}")
+        if current >= target:
+            log("Grow: target already reached, nothing to do")
+            return
+        states = {}
+        for s in sources:
+            row = conn.execute(
+                "SELECT next_page FROM backfill_state WHERE source_key = ? AND scope = 'general'",
+                (s["key"],),
+            ).fetchone()
+            states[s["key"]] = int(row["next_page"]) if row else 1
+
+        pages_done = 0
+        saved_total = 0
+        while pages_done < max_pages and current < target:
+            progressed = False
+            for src in sources:
+                if pages_done >= max_pages or current >= target:
+                    break
+                key = src["key"]
+                pg = states.get(key, 1)
+                if pg <= 0:
+                    continue
+                if key not in type_cache:
+                    try:
+                        tmap, _ = fetch_source_class_info(session, src)
+                    except Exception:
+                        tmap = {}
+                    type_cache[key] = tmap
+                data, latency_ms = db.fetch_source_json(
+                    session, src["api"], {"ac": "detail", "pg": pg}, timeout=(3.0, 8.0)
+                )
+                if not data or not isinstance(data.get("list"), list):
+                    with conn:
+                        db.record_source_fail(conn, key)
+                    log(f"  grow [{key}] pg={pg} fetch_failed, skip")
+                    continue
+                lst = data["list"]
+                with conn:
+                    db.record_source_ok(conn, key, latency_ms)
+                try:
+                    pc = int(data.get("pagecount") or 0)
+                except Exception:
+                    pc = 0
+                if not lst:
+                    states[key] = 0
+                    with conn:
+                        conn.execute(
+                            "INSERT INTO backfill_state(source_key, scope, next_page, updated_at) VALUES(?, 'general', 0, ?) "
+                            "ON CONFLICT(source_key, scope) DO UPDATE SET next_page=0, updated_at=excluded.updated_at",
+                            (key, int(time.time())),
+                        )
+                    log(f"  grow [{key}] exhausted at pg={pg}")
+                    continue
+                next_pg = pg + 1
+                if pc and pg >= pc:
+                    next_pg = 0
+                with conn:
+                    saved_ids = db.upsert_items(
+                        conn, src, lst, force_kids=False, allow_unclassified=False, type_map=type_cache[key]
+                    )
+                    conn.execute(
+                        "INSERT INTO backfill_state(source_key, scope, next_page, updated_at) VALUES(?, 'general', ?, ?) "
+                        "ON CONFLICT(source_key, scope) DO UPDATE SET next_page=excluded.next_page, updated_at=excluded.updated_at",
+                        (key, next_pg, int(time.time())),
+                    )
+                pages_done += 1
+                progressed = True
+                saved_total += len(saved_ids)
+                states[key] = next_pg
+                current = conn.execute("SELECT COUNT(*) FROM vods").fetchone()[0]
+                log(f"  grow page {pages_done}/{max_pages} vods={current} [{key}] pg={pg} raw={len(lst)} saved={len(saved_ids)} next={next_pg}")
+                if sleep_sec > 0:
+                    time.sleep(sleep_sec)
+                if current >= target:
+                    break
+            if not progressed:
+                if all(v <= 0 for v in states.values()):
+                    log("Grow: all sources exhausted")
+                else:
+                    log("Grow: no source succeeded this round, stopping for now")
+                break
+        current = conn.execute("SELECT COUNT(*) FROM vods").fetchone()[0]
+        log(f"Grow done: vods={current} target={target} pages={pages_done} saved_total={saved_total} elapsed={time.monotonic() - t0:.1f}s")
+    finally:
+        conn.close()
+        try:
+            session.close()
+        except Exception:
+            pass
+    run_reconcile()
+
+
 def run_enrich_meta(limit: int = 0, batch_size: int = 20, workers: int = 4) -> None:
     """Backfill aliases / English title / real vod_class for existing vods from their upstream sources."""
     t0 = time.monotonic()
@@ -610,6 +715,10 @@ def main() -> None:
     parser.add_argument("--enrich-batch", type=int, default=20, help="Batch size of upstream ids for --enrich-meta")
     parser.add_argument("--enrich-workers", type=int, default=4, help="Workers for --enrich-meta")
     parser.add_argument("--search-report", action="store_true", help="Print internal zero/low-hit search report")
+    parser.add_argument("--grow", action="store_true", help="Controlled resumable historical page crawl")
+    parser.add_argument("--grow-target", type=int, default=15000, help="Target local vod count for --grow")
+    parser.add_argument("--grow-pages", type=int, default=80, help="Max pages per --grow run")
+    parser.add_argument("--grow-sleep", type=float, default=0.2, help="Sleep seconds between pages for --grow")
     parser.add_argument("--stats", action="store_true", help="Print DB stats")
     parser.add_argument("--pages", type=int, default=12, help="Pages per source for --init")
     args = parser.parse_args()
@@ -627,7 +736,7 @@ def main() -> None:
     if args.stats and not (
         args.init or args.rebuild or args.incremental or args.kids
         or args.classics or args.index_titles or args.reconcile or args.prune_cache or args.warm_probes
-        or args.enrich_meta or args.search_report
+        or args.enrich_meta or args.search_report or args.grow
     ):
         print_stats()
         return
@@ -665,6 +774,8 @@ def main() -> None:
             run_enrich_meta(limit=args.enrich_limit, batch_size=args.enrich_batch, workers=args.enrich_workers)
         if args.search_report:
             print_search_report()
+        if args.grow:
+            run_grow(target=args.grow_target, max_pages=args.grow_pages, sleep_sec=args.grow_sleep)
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         lock_fd.close()
