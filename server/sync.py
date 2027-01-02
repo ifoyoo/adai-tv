@@ -450,6 +450,169 @@ def print_stats() -> None:
         conn.close()
 
 
+def _merge_match(target_norm: str, target_year: str, item: Dict) -> bool:
+    """Strict title / alias matching for cross-source backfill; never merge unrelated titles."""
+    name = str(item.get("vod_name") or "").strip()
+    if not name:
+        return False
+    rd = item.get("vod_year")
+    ry = str(rd or "").strip()[:4]
+    ty = str(target_year or "").strip()[:4]
+    if ty.isdigit() and ry.isdigit() and abs(int(ty) - int(ry)) > 1:
+        return False
+    if db.normalize_title(name) == target_norm:
+        return True
+    for alias, norm, _, _ in db.split_aliases(
+        str(item.get("vod_sub") or ""), str(item.get("vod_en") or ""), name
+    ):
+        if norm == target_norm:
+            return True
+    return False
+
+
+def run_merge_sources(limit: int = 300, workers: int = 4, wanted_sources: int = 2) -> None:
+    """Resumable multi-source backfill: find alternate playable sources for single-source vods."""
+    t0 = time.monotonic()
+    all_sources = db.load_sources()
+    env_only = os.environ.get("TVBOX_MERGE_SOURCES", "").strip()
+    if env_only:
+        allow = [k.strip() for k in env_only.split(",") if k.strip()]
+        src_map = {s["key"]: s for s in all_sources if s["key"] in allow}
+        search_sources = [src_map[k] for k in allow if k in src_map]
+    else:
+        # Verified search-capable sources first; others are fallback candidates only if configured.
+        allow = ["juliang", "hongniu", "jinying", "baofeng", "jisu", "youzhi", "guangsu"]
+        search_sources = [s for s in all_sources if s["key"] in allow]
+    if not search_sources:
+        log("Merge sources: no search sources configured")
+        return
+
+    conn = db.connect_db()
+    try:
+        rows = conn.execute(
+            """
+            SELECT v.id, v.vod_name, v.norm_title, v.core_title, v.cat_id, v.vod_year,
+                   v.source_count, vs.source_key AS cur_source
+            FROM vods v
+            JOIN vod_sources vs ON vs.vod_id = v.id
+            LEFT JOIN merge_state ms ON ms.vod_id = v.id
+            WHERE v.source_count = 1 AND ms.vod_id IS NULL AND v.vod_name != ''
+            ORDER BY
+                CASE WHEN v.vod_year BETWEEN '2016' AND '2025' THEN 0 ELSE 1 END,
+                v.hot_score DESC, v.source_count DESC, v.id
+            LIMIT ?
+            """,
+            (max(1, limit),),
+        ).fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        log("Merge sources: no unchecked single-source vods left")
+        return
+    log(f"Merge sources start: targets={len(rows)} limit={limit} workers={workers} sources={[s['key'] for s in search_sources]}")
+
+    def process(row):
+        target_id = row["id"]
+        target_norm = row["norm_title"] or db.normalize_title(row["vod_name"])
+        target_year = row["vod_year"] or ""
+        cur_source = row["cur_source"]
+        matched = 0
+        tried = 0
+        for src in search_sources:
+            if src["key"] == cur_source:
+                continue
+            tried += 1
+            session = db.make_http_session(pool_size=2)
+            try:
+                data, latency = db.fetch_source_json(
+                    session, src["api"], {"ac": "detail", "wd": row["vod_name"], "pg": 1}, timeout=(2.0, 4.0)
+                )
+            except Exception:
+                data = None
+            finally:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+            if not data or not isinstance(data.get("list"), list):
+                continue
+            matched_items = []
+            for item in data["list"]:
+                if not isinstance(item, dict):
+                    continue
+                if not _merge_match(target_norm, target_year, item):
+                    continue
+                try:
+                    cls = db.classify_item(
+                        type_name=str(item.get("type_name") or ""),
+                        vod_name=str(item.get("vod_name") or ""),
+                        vod_class=str(item.get("vod_class") or ""),
+                        vod_remarks=str(item.get("vod_remarks") or ""),
+                        episode_count=1, force_kids=False, allow_unclassified=False,
+                    )
+                except Exception:
+                    cls = None
+                if not cls:
+                    continue
+                if db._media_group(cls[0]) != db._media_group(row["cat_id"]):
+                    continue
+                matched_items.append(item)
+            if not matched_items:
+                continue
+            # Only add strict matches; upsert merges them into the target by normalize_title + media group.
+            conn2 = db.connect_db()
+            try:
+                sess2 = db.make_http_session(pool_size=2)
+                try:
+                    tmap, _ = fetch_source_class_info(sess2, src)
+                except Exception:
+                    tmap = {}
+                finally:
+                    try:
+                        sess2.close()
+                    except Exception:
+                        pass
+                try:
+                    db.upsert_items(conn2, src, matched_items[:3], force_kids=False, allow_unclassified=False, type_map=tmap)
+                    matched += 1
+                except Exception:
+                    pass
+            finally:
+                conn2.close()
+            if matched >= wanted_sources:
+                break
+
+        conn2 = db.connect_db()
+        try:
+            with conn2:
+                conn2.execute(
+                    "INSERT INTO merge_state(vod_id, matched, status, updated_at) VALUES(?, ?, ?, ?) "
+                    "ON CONFLICT(vod_id) DO UPDATE SET matched=excluded.matched, status=excluded.status, updated_at=excluded.updated_at",
+                    (target_id, matched, f"tried={tried}", int(time.time())),
+                )
+        finally:
+            conn2.close()
+        return target_id, matched
+
+    done = 0
+    matched_total = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futs = [ex.submit(process, r) for r in rows]
+        for f in concurrent.futures.as_completed(futs):
+            done += 1
+            try:
+                _, m = f.result()
+                matched_total += int(m or 0)
+            except Exception:
+                pass
+            if done % 30 == 0:
+                log(f"  merge progress {done}/{len(rows)} matched_sources={matched_total}")
+            if done % 10 == 0:
+                gc.collect()
+    log(f"Merge sources done: targets={len(rows)} matched_sources={matched_total} elapsed={time.monotonic() - t0:.1f}s")
+    run_reconcile()
+
+
 def run_grow(target: int = 15000, max_pages: int = 80, sleep_sec: float = 0.2, skip_pages: int = 40) -> None:
     """Controlled, resumable, low-concurrency historical page crawl until the local vod count reaches target."""
     t0 = time.monotonic()
@@ -744,6 +907,9 @@ def main() -> None:
     parser.add_argument("--grow-pages", type=int, default=80, help="Max pages per --grow run")
     parser.add_argument("--grow-sleep", type=float, default=0.2, help="Sleep seconds between pages for --grow")
     parser.add_argument("--grow-skip", type=int, default=40, help="Skip pages after 5 consecutive zero-new pages for --grow")
+    parser.add_argument("--merge-sources", action="store_true", help="Backfill alternate sources for single-source vods")
+    parser.add_argument("--merge-limit", type=int, default=300, help="Max single-source vods per --merge-sources run")
+    parser.add_argument("--merge-workers", type=int, default=4, help="Workers for --merge-sources")
     parser.add_argument("--stats", action="store_true", help="Print DB stats")
     parser.add_argument("--pages", type=int, default=12, help="Pages per source for --init")
     args = parser.parse_args()
@@ -761,7 +927,7 @@ def main() -> None:
     if args.stats and not (
         args.init or args.rebuild or args.incremental or args.kids
         or args.classics or args.index_titles or args.reconcile or args.prune_cache or args.warm_probes
-        or args.enrich_meta or args.search_report or args.grow
+        or args.enrich_meta or args.search_report or args.grow or args.merge_sources
     ):
         print_stats()
         return
@@ -802,6 +968,8 @@ def main() -> None:
         if args.grow:
             run_grow(target=args.grow_target, max_pages=args.grow_pages, sleep_sec=args.grow_sleep,
                      skip_pages=args.grow_skip)
+        if args.merge_sources:
+            run_merge_sources(limit=args.merge_limit, workers=args.merge_workers)
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         lock_fd.close()

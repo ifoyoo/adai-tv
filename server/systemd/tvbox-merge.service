@@ -1,0 +1,15 @@
+[Unit]
+Description=TVBox Multi-Source Backfill for Single-Source Vods
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/apps/tvbox
+Environment=PYTHONUNBUFFERED=1
+Environment=MALLOC_ARENA_MAX=2
+Environment=TVBOX_APP_DIR=/srv/apps/tvbox
+Environment=TVBOX_DATA_DIR=/srv/data/tvbox
+Environment=TVBOX_MERGE_SOURCES=juliang,hongniu,jinying,baofeng,jisu,youzhi,guangsu
+ExecStart=/usr/bin/python3 /srv/apps/tvbox/sync.py --merge-sources --merge-limit 300 --merge-workers 4
+Nice=10
+MemoryMax=180M

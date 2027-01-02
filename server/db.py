@@ -455,6 +455,12 @@ def init_db() -> None:
                 updated_at INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (source_key, scope)
             );
+            CREATE TABLE IF NOT EXISTS merge_state (
+                vod_id     INTEGER PRIMARY KEY,
+                matched    INTEGER NOT NULL DEFAULT 0,
+                status     TEXT DEFAULT '',
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
             """
         )
         lcols = {r[1] for r in conn.execute("PRAGMA table_info(line_reports)").fetchall()}
